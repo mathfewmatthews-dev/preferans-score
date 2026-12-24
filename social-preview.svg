@@ -36,6 +36,7 @@
     <text x="73" y="350"><tspan fill="#FFC400">•</tspan><tspan dx="18">кастомизация конвенций</tspan></text>
     <text x="73" y="400"><tspan fill="#FFC400">•</tspan><tspan dx="18">оценка возможных игр раунда</tspan></text>
     <text x="73" y="450"><tspan fill="#FFC400">•</tspan><tspan dx="18">настройки игрового стола</tspan></text>
+    <text x="73" y="500"><tspan fill="#FFC400">•</tspan><tspan dx="18">сохранение истории партий</tspan></text>
   </g>
 
   <g filter="url(#cardShadow)">
