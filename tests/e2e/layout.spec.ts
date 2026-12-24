@@ -672,6 +672,7 @@ test("metadata and social preview describe the public app", async ({ page, reque
       ogTitle: meta('meta[property="og:title"]'),
       ogUrl: meta('meta[property="og:url"]'),
       ogImage: meta('meta[property="og:image"]'),
+      twitterImage: meta('meta[name="twitter:image"]'),
       ogImageType: meta('meta[property="og:image:type"]'),
       ogImageWidth: meta('meta[property="og:image:width"]'),
       ogImageHeight: meta('meta[property="og:image:height"]'),
@@ -688,7 +689,8 @@ test("metadata and social preview describe the public app", async ({ page, reque
     ogLocale: "ru_RU",
     ogTitle: "Пуля преферанса",
     ogUrl: "https://preferans-score.online/",
-    ogImage: "https://preferans-score.online/social-preview.png",
+    ogImage: "https://preferans-score.online/social-preview.png?v=2",
+    twitterImage: "https://preferans-score.online/social-preview.png?v=2",
     ogImageType: "image/png",
     ogImageWidth: "1200",
     ogImageHeight: "630",
@@ -696,7 +698,7 @@ test("metadata and social preview describe the public app", async ({ page, reque
     twitterTitle: "Пуля преферанса"
   });
 
-  const imageResponse = await request.get("/social-preview.png");
+  const imageResponse = await request.get("/social-preview.png?v=2");
   expect(imageResponse.ok()).toBe(true);
   expect(imageResponse.headers()["content-type"]).toContain("image/png");
   const image = await imageResponse.body();
@@ -728,10 +730,14 @@ test("shared games use their own preview page and return to the synchronized app
   expect(landingResponse.ok()).toBe(true);
   const landingHtml = await landingResponse.text();
   expect(landingHtml).toContain('<meta property="og:title" content="Подключиться к общей партии">');
-  expect(landingHtml).toContain("https://preferans-score.online/game-preview.png");
+  const previewUrl = "https://preferans-score.online/game-preview.png?v=2";
+  for (const html of [landingHtml, await (await request.get("/game.html")).text()]) {
+    expect(html).toContain(`<meta property="og:image" content="${previewUrl}">`);
+    expect(html).toContain(`<meta name="twitter:image" content="${previewUrl}">`);
+  }
   expect(landingHtml).not.toContain("social-preview.png");
 
-  const imageResponse = await request.get("/game-preview.png");
+  const imageResponse = await request.get("/game-preview.png?v=2");
   expect(imageResponse.ok()).toBe(true);
   expect(imageResponse.headers()["content-type"]).toContain("image/png");
   const image = await imageResponse.body();
