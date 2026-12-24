@@ -1,0 +1,134 @@
+{
+  "add": {
+    "path": "icons/ui/add.svg",
+    "source": "lets-icons:add-ring-light"
+  },
+  "back": {
+    "path": "icons/ui/back.svg",
+    "source": "lets-icons:arrow-left-light"
+  },
+  "cancel": {
+    "path": "icons/ui/cancel.svg",
+    "source": "lets-icons:cancel-light"
+  },
+  "chevronDown": {
+    "path": "icons/ui/chevronDown.svg",
+    "source": "lets-icons:expand-down-light"
+  },
+  "check": {
+    "path": "icons/ui/check.svg",
+    "source": "lets-icons:done-light"
+  },
+  "close": {
+    "path": "icons/ui/close.svg",
+    "source": "lets-icons:close-round-light"
+  },
+  "convention": {
+    "path": "icons/ui/convention.svg",
+    "source": "lets-icons:file-dock-light"
+  },
+  "download": {
+    "path": "icons/ui/download.svg",
+    "source": "lets-icons:download-light"
+  },
+  "edit": {
+    "path": "icons/ui/edit.svg",
+    "source": "lets-icons:edit-light"
+  },
+  "error": {
+    "path": "icons/ui/error.svg",
+    "source": "lets-icons:dell-light"
+  },
+  "finish": {
+    "path": "icons/ui/finish.svg",
+    "source": "lets-icons:flag-finish-light"
+  },
+  "hide": {
+    "path": "icons/ui/hide.svg",
+    "source": "lets-icons:view-hide-light"
+  },
+  "info": {
+    "path": "icons/ui/info.svg",
+    "source": "lets-icons:info-light"
+  },
+  "install": {
+    "path": "icons/ui/install.svg",
+    "source": "lets-icons:arhive-import-light"
+  },
+  "login": {
+    "path": "icons/ui/login.svg",
+    "source": "lets-icons:sign-in-circle-light"
+  },
+  "logout": {
+    "path": "icons/ui/logout.svg",
+    "source": "lets-icons:sign-out-circle-light"
+  },
+  "menu": {
+    "path": "icons/ui/menu.svg",
+    "source": "lets-icons:meatballs-menu"
+  },
+  "redo": {
+    "path": "icons/ui/redo.svg",
+    "source": "lets-icons:refund-forward-light"
+  },
+  "report": {
+    "path": "icons/ui/report.svg",
+    "source": "lets-icons:chart-light"
+  },
+  "rules": {
+    "path": "icons/ui/rules.svg",
+    "source": "lets-icons:book-open-light"
+  },
+  "save": {
+    "path": "icons/ui/save.svg",
+    "source": "lets-icons:save-light"
+  },
+  "settings": {
+    "path": "icons/ui/settings.svg",
+    "source": "lets-icons:setting-line-light"
+  },
+  "success": {
+    "path": "icons/ui/success.svg",
+    "source": "lets-icons:done-ring-round-light"
+  },
+  "swap": {
+    "path": "icons/ui/swap.svg",
+    "source": "lets-icons:refresh-2-light"
+  },
+  "themeDark": {
+    "path": "icons/ui/themeDark.svg",
+    "source": "lets-icons:moon-light"
+  },
+  "themeLight": {
+    "path": "icons/ui/themeLight.svg",
+    "source": "lets-icons:sun-light"
+  },
+  "trash": {
+    "path": "icons/ui/trash.svg",
+    "source": "lets-icons:trash-light"
+  },
+  "undo": {
+    "path": "icons/ui/undo.svg",
+    "source": "lets-icons:refund-back-light"
+  },
+  "upload": {
+    "path": "icons/ui/upload.svg",
+    "source": "lets-icons:upload-light"
+  },
+  "user": {
+    "path": "icons/ui/user.svg",
+    "source": "lets-icons:user-light"
+  },
+  "warning": {
+    "path": "icons/ui/warning.svg",
+    "source": "lets-icons:question-light"
+  },
+  "panel": {
+    "path": "icons/ui/panel.svg",
+    "source": "figma:curtain_right_expand_left:180445:15197"
+  },
+  "share": {
+    "path": "icons/ui/share.svg",
+    "source": "lucide:share-2"
+  }
+}

@@ -46,6 +46,7 @@
       target.search = "";
       target.hash = "";
       if (/^[A-Za-z0-9_-]{16,64}$/.test(gameId)) target.searchParams.set("game", gameId);
+      if (params.has("emulator")) target.searchParams.set("emulator", params.get("emulator") || "1");
       const href = target.href;
       document.getElementById("openGameLink").href = href;
       window.location.replace(href);

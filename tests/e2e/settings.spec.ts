@@ -30,22 +30,68 @@ async function cssVariable(page: Page, name: string) {
 
 test.beforeEach(async ({ page }) => {
   await page.goto("/");
-  if (await page.locator("#mobileMenuButton").isVisible()) {
-    await page.locator("#mobileMenuButton").click();
+  if (await page.locator("#mobileSidebarButton").isVisible()) {
+    await page.locator("#mobileSidebarButton").click();
   }
-  await page.locator("#settingsButton").click();
-  await expect(page.locator("#colorSettingsDrawer")).toHaveClass(/open/);
+  await page.locator("#sidebarSettingsButton").click();
+  await expect(page.locator("#settingsPage")).toBeVisible();
 });
 
 test("all appearance settings update the live UI and reset", async ({ page }, testInfo) => {
+  const preview = page.locator(".table-settings-preview");
+  await expect(preview).toBeVisible();
+  await expect(page.locator('#lightModeButton [data-icon="themeLight"]')).toBeVisible();
+  await expect(page.locator('#darkModeButton [data-icon="themeDark"]')).toBeVisible();
+  await expect(page.locator("#lightModeButton .theme-segment-icon")).toHaveCSS("width", "18px");
+  await expect(page.locator("#darkModeButton .theme-segment-icon")).toHaveCSS("width", "18px");
+  await expect(page.locator(".table-settings-preview-sheet")).toBeVisible();
+  await expect(page.locator("#tableSettingsPreviewSheet .sector-name")).toHaveCount(4);
+  await expect(page.locator("#tableSettingsPreviewSheet .whist-grid-box")).toHaveCount(3);
+
   await page.screenshot({ path: testInfo.outputPath("settings-desktop.png"), fullPage: true });
+
+  const inactiveThemeGeometry = await page.locator("#darkModeButton").evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, background: style.backgroundColor, shadow: style.boxShadow, transform: style.transform };
+  });
+  await page.locator("#darkModeButton").hover();
+  const hoveredThemeGeometry = await page.locator("#darkModeButton").evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    const style = getComputedStyle(node);
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height, background: style.backgroundColor, shadow: style.boxShadow, transform: style.transform };
+  });
+  expect(hoveredThemeGeometry).toEqual(inactiveThemeGeometry);
 
   await page.locator("#darkModeButton").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await expect(page.locator("#darkModeButton")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".theme-segment")).toHaveCSS("outline-style", "none");
+  const darkThumbGeometry = await page.locator(".theme-segment").evaluate((node) => {
+    const thumb = getComputedStyle(node, "::before");
+    return {
+      boxSizing: thumb.boxSizing,
+      cssLeft: thumb.left,
+      cssRight: thumb.right,
+      rightInset: Number.parseFloat(thumb.right),
+      topInset: Number.parseFloat(thumb.top),
+    };
+  });
+  expect(darkThumbGeometry.boxSizing).toBe("border-box");
+  expect(darkThumbGeometry.cssRight).toBe("3px");
+  expect(Math.abs(darkThumbGeometry.rightInset - darkThumbGeometry.topInset)).toBeLessThan(1);
+  await page.locator(".theme-segment").screenshot({ path: testInfo.outputPath("theme-switch-dark.png") });
   await page.locator("#lightModeButton").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await expect(page.locator("#lightModeButton")).toHaveAttribute("aria-pressed", "true");
+
+  const previewBadgePlacement = await page.evaluate(() => {
+    const surface = document.querySelector(".table-settings-preview-surface")!.getBoundingClientRect();
+    const sheet = document.querySelector(".table-settings-preview-sheet-wrap")!.getBoundingClientRect();
+    const badge = document.querySelector(".table-settings-preview-badge")!.getBoundingClientRect();
+    return { insideSurface: badge.top >= surface.top, aboveCloth: badge.bottom < sheet.top };
+  });
+  expect(previewBadgePlacement).toEqual({ insideSurface: true, aboveCloth: true });
 
   for (const [id, variable] of colors) {
     await setInputValue(page, id, "#2468ac");
@@ -88,10 +134,17 @@ test("all appearance settings update the live UI and reset", async ({ page }, te
 
   await page.locator("#textBackdropShadow").check();
   await expect.poll(() => cssVariable(page, "--sheet-text-backdrop-shadow")).not.toBe("none");
+  await expect.poll(() => page.locator("#tableSettingsPreviewSheet .sheet-spoke").first().evaluate((node) =>
+    getComputedStyle(node).stroke)).toBe("rgb(36, 104, 172)");
+  await expect.poll(() => page.locator("#tableSettingsPreviewSheet text").first().evaluate((node) =>
+    getComputedStyle(node).fill)).toBe("rgb(36, 104, 172)");
+  await expect.poll(() => page.locator(".table-settings-preview-menu").evaluate((node) => ({
+    background: getComputedStyle(node).backgroundColor,
+    color: getComputedStyle(node).color
+  }))).toEqual({ background: "rgb(36, 104, 172)", color: "rgb(36, 104, 172)" });
   await page.screenshot({ path: testInfo.outputPath("settings-desktop-updated.png"), fullPage: true });
 
-  const sheetText = page.locator("#poolSheet text").filter({ hasText: "Игрок" }).first();
-  await expect(sheetText).toBeVisible();
+  const sheetText = page.locator("#poolSheet .sector-name").first();
   await expect.poll(() => sheetText.evaluate((node) => getComputedStyle(node).fill))
     .toBe("rgb(36, 104, 172)");
 
@@ -113,8 +166,8 @@ test("table image can be loaded and removed locally", async ({ page }) => {
 test("mobile color palette supports every color setting and labels wrap", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
-  await page.locator("#mobileMenuButton").click();
-  await page.locator("#settingsButton").click();
+  await page.locator("#mobileSidebarButton").click();
+  await page.locator("#sidebarSettingsButton").click();
   await setInputValue(page, "headerColor", "#111827");
   await setInputValue(page, "headerButtonColor", "#f59e0b");
   await setInputValue(page, "headerButtonTextColor", "#172033");
@@ -136,16 +189,32 @@ test("mobile color palette supports every color setting and labels wrap", async 
   await page.locator("#closePaletteButton").click();
   const label = page.locator("label[for='textBackdropOpacity'] > span");
   await expect(label).toHaveText("Прозрачность заливки текста поля");
-  await page.locator("#closeSettingsButton").click();
-  await page.locator("#mobileMenuButton").click();
-  await expect(page.locator("#headerActions")).toBeVisible();
-  await expect.poll(() => page.locator("#headerActions").evaluate((node) => getComputedStyle(node).backgroundColor))
+  await page.goBack();
+  await page.locator("#mobileSidebarButton").click();
+  await expect(page.locator("#appSidebar")).toBeVisible();
+  await expect.poll(() => page.locator("#appSidebar").evaluate((node) => getComputedStyle(node).backgroundColor))
     .toBe("rgb(17, 24, 39)");
-  await expect.poll(() => page.locator("#mobileMenuButton").evaluate((node) => getComputedStyle(node).backgroundColor))
-    .toBe("rgb(245, 158, 11)");
-  await expect.poll(() => page.locator("#mobileMenuButton").evaluate((node) => getComputedStyle(node).color))
-    .toBe("rgb(23, 32, 51)");
+  await expect.poll(() => page.locator("#mobileSidebarButton").evaluate((node) => getComputedStyle(node).backgroundColor))
+    .toBe("rgba(0, 0, 0, 0)");
+  await expect.poll(() => page.locator("#mobileSidebarButton").evaluate((node) => getComputedStyle(node).color))
+    .toBe("rgba(0, 0, 0, 0.85)");
   const noOverflow = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
   expect(noOverflow).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("settings-mobile.png"), fullPage: true });
+});
+
+test("selecting the active settings page from the mobile profile menu closes navigation", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("#settingsPage")).toBeVisible();
+
+  await page.locator("#mobileSidebarButton").click();
+  await expect(page.locator("#mobileSidebarButton")).toHaveAttribute("aria-expanded", "true");
+  await page.locator("#profileMenu").evaluate((menu) => { (menu as HTMLElement).hidden = false; });
+  await page.locator("#sidebarProfileButton").evaluate((button) => button.setAttribute("aria-expanded", "true"));
+  await page.locator("#profileSettingsButton").click();
+
+  await expect(page.locator("#settingsPage")).toBeVisible();
+  await expect(page.locator("#mobileSidebarButton")).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("body")).not.toHaveClass(/sidebar-mobile-open/);
+  await expect(page.locator("#profileMenu")).toBeHidden();
 });

@@ -22,33 +22,129 @@ service cloud.firestore {
         && request.resource.data.updatedAt is timestamp;
     }
 
+    function validAuthenticatedV2(gameId) {
+      return request.auth != null
+        && request.resource.data.keys().hasOnly([
+          'schemaVersion', 'gameId', 'revision', 'stateJson', 'stateHash',
+          'updatedAt', 'clientUpdatedAt', 'testOnly', 'expiresAt',
+          'accessVersion', 'accessMode', 'createdByUid'
+        ])
+        && request.resource.data.schemaVersion == 2
+        && request.resource.data.gameId == gameId
+        && request.resource.data.revision is int
+        && request.resource.data.revision > 0
+        && request.resource.data.stateHash is string
+        && request.resource.data.stateHash.size() == 64
+        && request.resource.data.stateJson is string
+        && request.resource.data.stateJson.size() < 900000
+        && request.resource.data.clientUpdatedAt is number
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.accessVersion == 1
+        && request.resource.data.accessMode == 'link-edit'
+        && request.resource.data.createdByUid is string
+        && request.resource.data.createdByUid.size() > 0;
+    }
+
+    function validAuthenticatedV3(gameId) {
+      return request.auth != null
+        && request.resource.data.keys().hasOnly([
+          'schemaVersion', 'gameId', 'revision', 'stateJson', 'stateHash',
+          'updatedAt', 'clientUpdatedAt', 'testOnly', 'expiresAt',
+          'accessVersion', 'accessMode', 'createdByUid',
+          'lifecycleStatus', 'completedAt'
+        ])
+        && request.resource.data.schemaVersion == 3
+        && request.resource.data.gameId == gameId
+        && request.resource.data.revision is int
+        && request.resource.data.revision > 0
+        && request.resource.data.stateHash is string
+        && request.resource.data.stateHash.size() == 64
+        && request.resource.data.stateJson is string
+        && request.resource.data.stateJson.size() < 900000
+        && request.resource.data.clientUpdatedAt is number
+        && request.resource.data.updatedAt is timestamp
+        && request.resource.data.accessVersion == 1
+        && request.resource.data.accessMode == 'link-edit'
+        && request.resource.data.createdByUid is string
+        && request.resource.data.createdByUid.size() > 0
+        && request.resource.data.lifecycleStatus in ['active', 'completed']
+        && (request.resource.data.completedAt == null || request.resource.data.completedAt is number)
+        && (request.resource.data.lifecycleStatus == 'active' || request.resource.data.completedAt is number);
+    }
+
+    function durableAccount() {
+      return request.auth != null
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && (!('email_verified' in request.auth.token) || request.auth.token.email_verified == true);
+    }
+
     function validLegacy() {
       return !('schemaVersion' in request.resource.data)
+        && !('testOnly' in request.resource.data)
         && request.resource.data.stateJson is string
         && request.resource.data.stateJson.size() < 900000;
+    }
+
+    // Production games always carry accessVersion + createdByUid and never set testOnly, so a
+    // document that is testOnly and has neither field can only be a disposable test fixture.
+    function isPurgeableTestDoc(data) {
+      return ('testOnly' in data)
+        && data.testOnly == true
+        && !('accessVersion' in data)
+        && !('createdByUid' in data);
     }
 
     match /games/{gameId} {
       allow read: if validGameId(gameId);
       allow create: if validGameId(gameId)
-        && ((validV2(gameId) && request.resource.data.revision == 1) || validLegacy());
-      allow update: if validGameId(gameId)
         && (
-          (validV2(gameId)
-            && request.resource.data.revision == (('schemaVersion' in resource.data) && resource.data.schemaVersion == 2 ? resource.data.revision + 1 : 1))
-          || ((!('schemaVersion' in resource.data) || resource.data.schemaVersion != 2) && validLegacy())
+          (validAuthenticatedV3(gameId)
+            && request.resource.data.revision == 1
+            && request.resource.data.lifecycleStatus == 'active'
+            && request.resource.data.createdByUid == request.auth.uid)
+          ||
+          (validAuthenticatedV2(gameId)
+            && request.resource.data.revision == 1
+            && request.resource.data.createdByUid == request.auth.uid)
+          || (validV2(gameId) && request.resource.data.revision == 1)
+          || validLegacy()
         );
-      allow delete: if resource.data.testOnly == true;
+      allow update: if validGameId(gameId)
+        && (!('lifecycleStatus' in resource.data) || resource.data.lifecycleStatus != 'completed')
+        && (
+          (validAuthenticatedV3(gameId)
+            && request.resource.data.revision == (('revision' in resource.data) ? resource.data.revision + 1 : 1)
+            && (('createdByUid' in resource.data)
+              ? request.resource.data.createdByUid == resource.data.createdByUid
+              : request.resource.data.createdByUid == request.auth.uid))
+          ||
+          (validAuthenticatedV2(gameId)
+            && (!('schemaVersion' in resource.data) || resource.data.schemaVersion < 3)
+            && request.resource.data.revision == (('schemaVersion' in resource.data) && resource.data.schemaVersion == 2 ? resource.data.revision + 1 : 1)
+            && (('createdByUid' in resource.data)
+              ? request.resource.data.createdByUid == resource.data.createdByUid
+              : request.resource.data.createdByUid == request.auth.uid))
+          ||
+          (!('accessVersion' in resource.data)
+            && validV2(gameId)
+            && request.resource.data.revision == (('schemaVersion' in resource.data) && resource.data.schemaVersion == 2 ? resource.data.revision + 1 : 1))
+          || (!('schemaVersion' in resource.data) && validLegacy())
+        );
+      allow delete: if isPurgeableTestDoc(resource.data);
 
       match /events/{eventId} {
         allow read: if validGameId(gameId);
         allow create: if validGameId(gameId)
+          && (!exists(/databases/$(database)/documents/games/$(gameId))
+            || !('lifecycleStatus' in get(/databases/$(database)/documents/games/$(gameId)).data)
+            || get(/databases/$(database)/documents/games/$(gameId)).data.lifecycleStatus != 'completed')
           && eventId.matches('^[A-Fa-f0-9-]{36}$')
           && request.resource.data.keys().hasOnly([
             'schemaVersion', 'eventId', 'gameId', 'baseRevision', 'revision',
-            'beforeHash', 'afterHash', 'eventJson', 'createdAt'
+            'beforeHash', 'afterHash', 'eventJson', 'createdAt', 'actorUid'
           ])
-          && request.resource.data.schemaVersion == 2
+          && request.resource.data.schemaVersion in [2, 3]
           && request.resource.data.eventId == eventId
           && request.resource.data.gameId == gameId
           && request.resource.data.baseRevision is int
@@ -60,9 +156,11 @@ service cloud.firestore {
           && request.resource.data.eventJson is string
           && request.resource.data.eventJson.size() < 900000
           && request.resource.data.createdAt is timestamp
+          && (!('actorUid' in request.resource.data)
+            || (request.auth != null && request.resource.data.actorUid == request.auth.uid))
           && getAfter(/databases/$(database)/documents/games/$(gameId)).data.revision == request.resource.data.revision;
         allow update: if false;
-        allow delete: if get(/databases/$(database)/documents/games/$(gameId)).data.testOnly == true;
+        allow delete: if isPurgeableTestDoc(get(/databases/$(database)/documents/games/$(gameId)).data);
       }
 
       match /backups/{backupId} {
@@ -74,7 +172,98 @@ service cloud.firestore {
           && request.resource.data.sourceJson.size() < 900000
           && request.resource.data.migratedAt is timestamp;
         allow update: if false;
-        allow delete: if get(/databases/$(database)/documents/games/$(gameId)).data.testOnly == true;
+        allow delete: if isPurgeableTestDoc(get(/databases/$(database)/documents/games/$(gameId)).data);
+      }
+    }
+
+    match /users/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow create, update: if request.auth != null
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL', 'emailVerified', 'firstName', 'lastName', 'updatedAt'
+        ])
+        && request.resource.data.uid == uid
+        && request.resource.data.updatedAt is timestamp;
+      allow delete: if request.auth != null && request.auth.uid == uid;
+
+      match /games/{gameId} {
+        allow read: if durableAccount() && request.auth.uid == uid;
+        allow create, update: if durableAccount()
+          && request.auth.uid == uid
+          && validGameId(gameId)
+          && request.resource.data.keys().hasOnly([
+            'gameId', 'gameTitle', 'convention', 'players', 'poolTarget', 'revision',
+            'gameUpdatedAt', 'lastOpenedAt', 'lifecycleStatus', 'completedAt', 'hiddenAt',
+            'participantId', 'seatId'
+          ])
+          && request.resource.data.gameId == gameId
+          && (!('gameTitle' in request.resource.data)
+            || (request.resource.data.gameTitle is string && request.resource.data.gameTitle.size() <= 80))
+          && request.resource.data.convention is string
+          && request.resource.data.players is list
+          && request.resource.data.players.size() >= 3
+          && request.resource.data.players.size() <= 5
+          && request.resource.data.poolTarget is number
+          && request.resource.data.revision is int
+          && request.resource.data.revision >= 0
+          && request.resource.data.gameUpdatedAt is number
+          && request.resource.data.lastOpenedAt is timestamp
+          && (!('lifecycleStatus' in request.resource.data)
+            || request.resource.data.lifecycleStatus in ['active', 'completed'])
+          && (!('completedAt' in request.resource.data)
+            || request.resource.data.completedAt == null
+            || request.resource.data.completedAt is number)
+          && (!('hiddenAt' in request.resource.data)
+            || request.resource.data.hiddenAt == null
+            || request.resource.data.hiddenAt is timestamp);
+        allow delete: if durableAccount() && request.auth.uid == uid;
+      }
+
+      match /results/{gameId} {
+        allow read: if durableAccount() && request.auth.uid == uid;
+        allow create, update: if durableAccount()
+          && request.auth.uid == uid
+          && validGameId(gameId)
+          && request.resource.data.keys().hasOnly([
+            'gameId', 'conventionStatsId', 'net', 'won', 'lost', 'positive',
+            'negative', 'zero', 'finishedEarly', 'completedAt'
+          ])
+          && request.resource.data.gameId == gameId
+          && request.resource.data.conventionStatsId is string
+          && request.resource.data.net is number
+          && request.resource.data.completedAt is number;
+        allow delete: if durableAccount() && request.auth.uid == uid;
+      }
+
+      match /preferences/{preferenceId} {
+        allow read: if durableAccount() && request.auth.uid == uid;
+        allow create, update: if durableAccount()
+          && request.auth.uid == uid
+          && preferenceId == 'interface'
+          && request.resource.data.keys().hasOnly([
+            'appearanceMode', 'themeColor', 'buttonTextColor',
+            'sidebarButtonColor', 'sidebarButtonTextColor', 'sidebarTextColor', 'sidebarColor',
+            'backgroundColor', 'tableColor', 'clothColor', 'fieldTextColor', 'clothOpacity',
+            'textBackdropColor', 'textBackdropOpacity', 'textBackdropShadow', 'lineColor', 'updatedAt'
+          ])
+          && request.resource.data.appearanceMode in ['light', 'dark']
+          && request.resource.data.updatedAt is timestamp;
+        allow delete: if durableAccount() && request.auth.uid == uid;
+      }
+
+      match /conventions/{conventionId} {
+        allow read: if durableAccount() && request.auth.uid == uid;
+        allow create, update: if durableAccount()
+          && request.auth.uid == uid
+          && conventionId.matches('^[A-Za-zА-Яа-яЁё0-9_-]{1,80}$')
+          && request.resource.data.keys().hasOnly(['id', 'name', 'config', 'updatedAt'])
+          && request.resource.data.id == conventionId
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.config is map
+          && request.resource.data.updatedAt is timestamp;
+        allow delete: if durableAccount() && request.auth.uid == uid;
       }
     }
   }

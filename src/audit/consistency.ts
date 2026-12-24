@@ -27,7 +27,16 @@ export async function auditSnapshot(snapshot: GameSnapshotEnvelope, events: Game
       if (first.baseRevision !== 0) issues.push(issue("EVENTS_INCOMPLETE", "events", "Набор событий начинается не с нулевой ревизии.", "warning"));
       else {
         const baseState = reverseFirstPatch(snapshot.state, first);
-        const base: GameSnapshotEnvelope = { schemaVersion: GAME_SCHEMA_VERSION, gameId: snapshot.gameId, revision: 0, state: baseState, stateHash: await hashValue(baseState), updatedAt: 0 };
+        const base: GameSnapshotEnvelope = {
+          schemaVersion: GAME_SCHEMA_VERSION,
+          gameId: snapshot.gameId,
+          revision: 0,
+          state: baseState,
+          stateHash: await hashValue(baseState),
+          updatedAt: 0,
+          lifecycleStatus: baseState.lifecycleStatus === "completed" ? "completed" : "active",
+          completedAt: baseState.lifecycleStatus === "completed" ? Number(baseState.completedAt || 0) || null : null,
+        };
         const replayed = await replayEvents(base, events);
         if (replayed.revision !== snapshot.revision || replayed.stateHash !== snapshot.stateHash) issues.push(issue("EVENT_REPLAY_MISMATCH", "events", "События не воспроизводят текущий снимок."));
       }

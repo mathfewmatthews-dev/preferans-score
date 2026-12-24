@@ -1,7 +1,7 @@
 import type { GameState, JsonValue } from "./game-state.ts";
 import { assertValidGameState, cloneGameState } from "./game-state.ts";
 
-export const GAME_SCHEMA_VERSION = 2 as const;
+export const GAME_SCHEMA_VERSION = 3 as const;
 
 export type GameEventType =
   | "game-created"
@@ -13,6 +13,14 @@ export type GameEventType =
   | "scores-calculated"
   | "undo"
   | "redo"
+  | "game-finalized"
+  | "game-finished-early"
+  | "game-renamed"
+  | "seat-claimed"
+  | "seat-released"
+  | "seats-reordered"
+  | "player-renamed"
+  | "participant-linked"
   | "state-migrated";
 
 export interface GameCommand {
@@ -47,6 +55,8 @@ export interface GameSnapshotEnvelope {
   state: GameState;
   stateHash: string;
   updatedAt: number;
+  lifecycleStatus: "active" | "completed";
+  completedAt: number | null;
 }
 
 function jsonValue(value: unknown): JsonValue {
@@ -146,5 +156,14 @@ export async function replayEvents(base: GameSnapshotEnvelope, events: GameEvent
     if (event.afterHash !== hash) throw new Error(`Событие ${event.eventId} не воспроизводит заявленное состояние.`);
     revision = event.revision;
   }
-  return { schemaVersion: GAME_SCHEMA_VERSION, gameId: base.gameId, revision, state, stateHash: hash, updatedAt: Date.now() };
+  return {
+    schemaVersion: GAME_SCHEMA_VERSION,
+    gameId: base.gameId,
+    revision,
+    state,
+    stateHash: hash,
+    updatedAt: Date.now(),
+    lifecycleStatus: state.lifecycleStatus === "completed" ? "completed" : "active",
+    completedAt: state.lifecycleStatus === "completed" ? Number(state.completedAt || Date.now()) : null,
+  };
 }

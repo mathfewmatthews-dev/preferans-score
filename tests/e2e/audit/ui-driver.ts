@@ -9,10 +9,15 @@ export async function openCleanApp(page: Page) {
       .forEach((key) => localStorage.removeItem(key));
   });
   await page.reload();
-  await expect(page.locator("#startButton")).toBeVisible();
+  await expect(page.locator("#homeView")).toBeVisible();
 }
 
 export async function startGame(page: Page, convention = "Сочи", playerCount = 3) {
+  if (!(await page.locator("#newGameModal").evaluate((node) => node.classList.contains("open")))) {
+    if (await page.locator("#mobileSidebarButton").isVisible()) await page.locator("#mobileSidebarButton").click();
+    await page.locator("#sidebarNewGameButton").click();
+  }
+  await expect(page.locator("#newGameModal")).toHaveClass(/open/);
   await page.locator("#convention").selectOption(convention);
   await page.locator("#playerCount").selectOption(String(playerCount));
   const names = ["Анна", "Борис", "Вера", "Глеб", "Дина"];
@@ -21,19 +26,43 @@ export async function startGame(page: Page, convention = "Сочи", playerCount
   }
   await page.locator("#startButton").click();
   await expect(page.locator("body")).toHaveClass(/game-started/);
+  const seatChooser = page.locator("#seatChooserModal");
+  if (await seatChooser.isVisible()) await seatChooser.locator("[data-seat-spectator]").click();
+}
+
+export async function openGameAction(page: Page, selector: string) {
+  const menu = page.locator("#gameActionsMenu");
+  if (await menu.isHidden()) await page.locator("#gameActionsButton").click();
+  const action = page.locator(selector);
+  await expect(action).toBeVisible();
+  await action.click();
 }
 
 export async function clickHeaderAction(page: Page, selector: string) {
-  const action = page.locator(selector);
-  if (!(await action.isVisible())) {
-    await page.locator("#mobileMenuButton").click();
-    await expect(action).toBeVisible();
+  const replacements: Record<string, string> = {
+    "#undoButton": "#gameUndoButton",
+    "#redoButton": "#gameRedoButton",
+    "#resetButton": "#gameResetButton",
+    "#saveButton": "#gameSaveButton",
+    "#reportButton": "#gameReportButton",
+    "#conventionButton": "#gameConventionButton",
+    "#newGameButton": "#sidebarNewGameButton",
+  };
+  const target = replacements[selector] || selector;
+  if (target === "#sidebarNewGameButton" && await page.locator("#mobileSidebarButton").isVisible()) {
+    await page.locator("#mobileSidebarButton").click();
   }
+  if (target.startsWith("#game") || target.startsWith("#floating")) {
+    await openGameAction(page, target);
+    return;
+  }
+  const action = page.locator(target);
+  await expect(action).toBeVisible();
   await action.click();
 }
 
 async function openRecord(page: Page, type: string) {
-  await page.locator("#floatingRecordButton").click();
+  await openGameAction(page, "#floatingRecordButton");
   await expect(page.locator("#recordModal")).toHaveClass(/open/);
   await page.locator(`[data-type="${type}"]`).click();
 }
@@ -65,7 +94,12 @@ export async function recordMisere(page: Page, declarer: number, tricks: number[
   await page.locator(`[data-declarer="${declarer}"]`).click();
   await page.locator("#nextStepButton").click();
   await page.locator("#nextStepButton").click();
-  await setTricks(page, tricks);
+  const declarerTricks = Number(tricks[declarer] || 0);
+  if (declarerTricks === 0) {
+    await page.locator("#roundRows .misere-played-button").click();
+  } else {
+    await page.locator(`[data-trick-button="${declarer}"][data-value="${declarerTricks}"]`).click();
+  }
   await page.locator("#addButton").click();
 }
 

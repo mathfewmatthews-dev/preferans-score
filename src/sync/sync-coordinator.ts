@@ -52,6 +52,7 @@ export class SyncCoordinator {
   pendingEvents(): GameEvent[] { return cloneGameState(this.pending); }
 
   async stage(command: GameCommand, before: GameState, after: GameState): Promise<void> {
+    if (this.snapshot.lifecycleStatus === "completed") throw new Error("Завершённая партия доступна только для просмотра.");
     const base = this.pending.length ? this.pending[this.pending.length - 1]!.revision : this.snapshot.revision;
     const event = await createGameEvent({ gameId: this.options.gameId, baseRevision: base, clientId: this.options.clientId, command, before, after });
     this.pending.push(event);
@@ -68,7 +69,12 @@ export class SyncCoordinator {
         let event = this.pending[0]!;
         const state = applyPatch(this.snapshot.state, event.patch);
         if (event.baseRevision !== this.snapshot.revision) {
-          if (!canRebasePatch(this.snapshot.state, this.snapshot.state, event.patch)) throw new Error("Конфликт параллельных изменений.");
+          // The event was authored against an older revision, so its patch.previous holds
+          // the values it expected on the keys it touches. Rebasing is safe only if the live
+          // snapshot still holds those same values; reconstruct that authored base so the
+          // conflict check compares it against the current snapshot (mirrors acceptRemote()).
+          const authoredBase = { ...this.snapshot.state, ...event.patch.previous } as GameState;
+          if (!canRebasePatch(authoredBase, this.snapshot.state, event.patch)) throw new Error("Конфликт параллельных изменений.");
           event = await createGameEvent({
             gameId: this.options.gameId,
             baseRevision: this.snapshot.revision,
@@ -89,7 +95,7 @@ export class SyncCoordinator {
     } catch (error) {
       const remote = await this.options.repository.load(this.options.gameId).catch(() => null);
       if (remote && remote.revision > this.snapshot.revision) await this.acceptRemote(remote);
-      else this.options.onStatus(error instanceof Error && /conflict|ревизи/i.test(error.message) ? "conflict" : "offline", error);
+      else this.options.onStatus(error instanceof Error && /conflict|конфликт|ревизи/i.test(error.message) ? "conflict" : "offline", error);
     } finally {
       this.flushing = false;
     }
@@ -107,7 +113,13 @@ export class SyncCoordinator {
       const rebasedState = applyPatch(remote.state, first.patch);
       this.pending[0] = await createGameEvent({ gameId: this.options.gameId, baseRevision: remote.revision, clientId: this.options.clientId, command: first.command, before: remote.state, after: rebasedState, eventId: first.eventId });
     }
-    this.snapshot = { ...cloneGameState(remote), schemaVersion: GAME_SCHEMA_VERSION, stateHash: await hashValue(remote.state) };
+    this.snapshot = {
+      ...cloneGameState(remote),
+      schemaVersion: GAME_SCHEMA_VERSION,
+      stateHash: await hashValue(remote.state),
+      lifecycleStatus: remote.state.lifecycleStatus === "completed" ? "completed" : "active",
+      completedAt: remote.state.lifecycleStatus === "completed" ? Number(remote.state.completedAt || remote.completedAt || 0) || null : null,
+    };
     this.options.onRemoteState(cloneGameState(remote.state), this.currentSnapshot());
     this.options.onPendingChange(this.pendingEvents(), this.currentSnapshot());
     if (this.pending.length) void this.flush();

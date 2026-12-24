@@ -1,4 +1,4 @@
-const CACHE_NAME = "preference-pwa-v89";
+const CACHE_NAME = "preference-pwa-v168";
 const BUILD_ASSETS = [];
 const APP_SHELL = [
   "./",
@@ -17,6 +17,14 @@ const APP_SHELL = [
   "icons/pwa-192.png",
   "icons/pwa-512.png",
   "icons/pwa-maskable-512.png",
+  "icons/cards/spade-center.svg",
+  "icons/cards/spade-corner.svg",
+  "icons/cards/club-center.svg",
+  "icons/cards/club-corner.svg",
+  "icons/cards/diamond-center.svg",
+  "icons/cards/diamond-corner.svg",
+  "icons/cards/heart-center.svg",
+  "icons/cards/heart-corner.svg",
   "fonts/share-tech-rus.ttf",
   ...BUILD_ASSETS
 ];
@@ -45,10 +53,10 @@ self.addEventListener("fetch", (event) => {
   }
 
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request).then((response) => {
+    fetch(event.request).then((response) => {
       const copy = response.clone();
       caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
       return response;
-    }))
+    }).catch(() => caches.match(event.request))
   );
 });

@@ -9,7 +9,7 @@ const files = [
 ];
 
 for (const file of files) await copyIfPresent(path.join(root, file), path.join(dist, file));
-for (const directory of ["icons", "fonts"]) await copyIfPresent(path.join(root, directory), path.join(dist, directory));
+for (const directory of ["icons", "fonts", "cards"]) await copyIfPresent(path.join(root, directory), path.join(dist, directory));
 
 const indexPath = path.join(dist, "index.html");
 let index = await fs.readFile(indexPath, "utf8");

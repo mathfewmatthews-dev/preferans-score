@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickHeaderAction, openCleanApp, recordManual, snapshot, startGame } from "./ui-driver";
+import { clickHeaderAction, openCleanApp, recordManual, snapshot, startGame, openGameAction } from "./ui-driver";
 
 function category(type: string) { test.info().annotations.push({ type: "auditCategory", description: type }); }
 
@@ -29,9 +29,11 @@ test("экспорт и импорт возвращают расчётное с�
   const file = await download.path();
   expect(file).toBeTruthy();
   await clickHeaderAction(page, "#newGameButton");
-  await expect(page.locator("#appConfirmTitle")).toHaveText("Начать новую игру?");
+  await expect(page.locator("#appConfirmTitle")).toHaveText("Начать ещё одну партию?");
   await page.locator("#confirmAppConfirmButton").click();
-  await expect(page.locator("body")).not.toHaveClass(/game-started/);
+  await expect(page.locator("#newGameModal")).toHaveClass(/open/);
+  await page.locator("#startButton").click();
+  await expect(page.locator("body")).toHaveClass(/game-started/);
   await page.locator("#loadInput").setInputFiles(file!);
   await expect(page.locator("body")).toHaveClass(/game-started/);
   const actual = await snapshot(page);
@@ -43,7 +45,7 @@ test("экспорт и импорт возвращают расчётное с�
 test("неполный мастер блокирует запись и показывает причину", async ({ page }) => {
   category("record-wizard");
   await startGame(page, "Сочи", 3);
-  await page.locator("#floatingRecordButton").click();
+  await openGameAction(page, "#floatingRecordButton");
   await page.locator('[data-type="Взятки"]').click();
   await page.locator("#nextStepButton").click();
   await page.locator('[data-trick-button="0"][data-value="6"]').click();
@@ -59,15 +61,17 @@ test("desktop/mobile не создают горизонтальный overflow �
   category("appearance");
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
-    await page.reload();
-    if (viewport.width < 721) await page.locator("#mobileMenuButton").click();
-    await expect(page.locator("#startButton")).toBeVisible();
+    await openCleanApp(page);
+    await startGame(page);
+    await expect(page.locator(".score-area")).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
 });
 
 test("ручной подсчёт, возможные игры и текстовый отчёт доступны через UI", async ({ page }) => {
   category("possible-games");
+  await clickHeaderAction(page, "#newGameButton");
+  await expect(page.locator("#newGameModal")).toHaveClass(/open/);
   await page.locator("#scoreCountingMode").selectOption("manual");
   await startGame(page, "Сочи", 3);
   await expect(page.locator("#possibleGamesCard")).toBeVisible();
@@ -86,8 +90,11 @@ test("ручной подсчёт, возможные игры и текстов
 
 test("все игровые настройки конвенции доступны и создают пользовательский пресет", async ({ page }) => {
   category("record-wizard");
+  await clickHeaderAction(page, "#newGameButton");
+  await expect(page.locator("#newGameModal")).toHaveClass(/open/);
   await page.locator("#playerCount").selectOption("4");
-  await clickHeaderAction(page, "#conventionButton");
+  await page.locator("#convention").selectOption("__custom__");
+  await expect(page.locator("#conventionModal")).toHaveClass(/open/);
   const fields = page.locator("[data-convention-setting]");
   expect(await fields.count()).toBe(24);
   for (const pattern of ["6", "6-7", "6-7-8", "cycle-6-7-8", "6-7-7-8", "6-7-8-9"]) {
@@ -102,16 +109,38 @@ test("все игровые настройки конвенции доступн
   await page.locator('[data-convention-setting="whistShortfallDistribution"]').selectOption("whisters-passers");
   await page.locator('[data-convention-setting="whistResponsibility"]').selectOption("full");
   await page.locator('[data-convention-setting="declarerRemizWhistMode"]').selectOption("greedy");
-  await page.locator('[data-convention-setting="raspassZeroTricksPool"]').check();
+  await page.locator('[data-convention-setting="raspassZeroTricksPoolPoints"]').fill("2");
   await page.locator('[data-convention-setting="restingTalonPool"]').check();
   await page.locator("#conventionName").fill("Матрица настроек");
-  await page.locator("#closeConventionButton").click();
+  await page.locator("#saveConventionButton").click();
   await startGame(page, "Матрица настроек", 4);
   const actual = await snapshot(page);
   const custom = actual.customConventions[0];
   expect(custom).toMatchObject({
     whistRequirementMode: "each", whistShortfallDistribution: "whisters-passers",
     whistResponsibility: "full", declarerRemizWhistMode: "greedy",
-    raspassZeroTricksPool: true, restingTalonPool: "yes", raspassProgression: "6-7-8-9"
+    raspassZeroTricksPoolPoints: 2, restingTalonPool: "yes", raspassProgression: "6-7-8-9"
   });
+});
+
+test("старый boolean-параметр награды за ноль взяток преобразуется в одно очко", async ({ page }) => {
+  category("persistence");
+  await clickHeaderAction(page, "#newGameButton");
+  await page.locator("#convention").selectOption("__custom__");
+  await page.locator("#conventionName").fill("Старая конвенция");
+  await page.locator("#saveConventionButton").click();
+  await startGame(page, "Старая конвенция", 3);
+  await page.evaluate(() => {
+    const gameId = new URLSearchParams(location.search).get("game");
+    const key = gameId ? `preferans.autosave.v1.shared.${gameId}` : "preferans.autosave.v1";
+    const saved = JSON.parse(localStorage.getItem(key) || "{}");
+    const convention = saved.state.customConventions.find((item: { name: string }) => item.name === "Старая конвенция");
+    delete convention.raspassZeroTricksPoolPoints;
+    convention.raspassZeroTricksPool = true;
+    localStorage.setItem(key, JSON.stringify(saved));
+  });
+  await page.reload();
+  await expect(page.locator("body")).toHaveClass(/game-started/);
+  await openGameAction(page, "#gameConventionButton");
+  await expect(page.locator('[data-convention-setting="raspassZeroTricksPoolPoints"]')).toHaveValue("1");
 });

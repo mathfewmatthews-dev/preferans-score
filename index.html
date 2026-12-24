@@ -32,43 +32,118 @@
     (() => {
       const root = document.documentElement;
       const meta = document.querySelector('meta[name="theme-color"]');
-      let mode = "light";
-      let colors = {
-        header: "#ffffff",
-        headerText: "#23282f",
-        headerButton: "#2b313a",
-        headerButtonText: "#ffffff",
-      };
       const validColor = (value, fallback) => /^#[0-9a-f]{6}$/i.test(value || "") ? value : fallback;
+      let source = null;
+      let mode = "light";
       try {
+        const profile = JSON.parse(localStorage.getItem("preferans.profile.interface.v1") || "null");
         const saved = JSON.parse(localStorage.getItem("preferans.autosave.v1") || "null");
-        const savedState = saved?.started && saved.state ? saved.state : null;
-        if (savedState) {
-          mode = savedState.appearanceMode === "dark" ? "dark" : "light";
-          const defaults = mode === "dark"
-            ? { header: "#23282f", headerText: "#ffffff", headerButton: "#ffffff", headerButtonText: "#23282f" }
-            : colors;
-          colors = {
-            header: validColor(savedState.headerColor, defaults.header),
-            headerText: validColor(savedState.headerTextColor, defaults.headerText),
-            headerButton: validColor(savedState.headerButtonColor, defaults.headerButton),
-            headerButtonText: validColor(savedState.headerButtonTextColor, defaults.headerButtonText),
-          };
-        }
+        source = profile || (saved?.started && saved.state ? saved.state : null);
+        mode = source?.appearanceMode === "dark" ? "dark" : "light";
       } catch (error) {
-        // A damaged autosave must not delay the first paint.
+        // Damaged local data must not delay the first paint.
       }
+      const defaults = mode === "dark"
+        ? {
+            accent: "#ffffff",
+            buttonText: "#23282f",
+            header: "#23282f",
+            headerText: "#ffffff",
+            headerButton: "#ffffff",
+            headerButtonText: "#23282f",
+            background: "#252a31",
+          }
+        : {
+            accent: "#2b313a",
+            buttonText: "#ffffff",
+            header: "#ffffff",
+            headerText: "#23282f",
+            headerButton: "#2b313a",
+            headerButtonText: "#ffffff",
+            background: "#ffffff",
+          };
+      const colors = {
+        accent: validColor(source?.themeColor, defaults.accent),
+        buttonText: validColor(source?.buttonTextColor, defaults.buttonText),
+        header: validColor(source?.sidebarColor || source?.headerColor, defaults.header),
+        headerText: validColor(source?.sidebarTextColor || source?.headerTextColor, defaults.headerText),
+        headerButton: validColor(source?.sidebarButtonColor || source?.headerButtonColor, defaults.headerButton),
+        headerButtonText: validColor(source?.sidebarButtonTextColor || source?.headerButtonTextColor, defaults.headerButtonText),
+        background: validColor(source?.backgroundColor, defaults.background),
+      };
       root.dataset.theme = mode;
+      root.style.setProperty("--accent", colors.accent);
+      root.style.setProperty("--button-text", colors.buttonText);
       root.style.setProperty("--header-bg", colors.header);
       root.style.setProperty("--header-text", colors.headerText);
       root.style.setProperty("--header-button-bg", colors.headerButton);
       root.style.setProperty("--header-button-text", colors.headerButtonText);
+      root.style.setProperty("--bg", colors.background);
+      root.style.setProperty("--surface", colors.background);
       if (meta) meta.setAttribute("content", colors.header);
     })();
   </script>
-  <link rel="stylesheet" href="styles.css?v=85">
+  <script>
+    (() => {
+      const local = ["localhost", "127.0.0.1"].includes(location.hostname);
+      if (!local || !("serviceWorker" in navigator)) return;
+      const key = "preferans.dev.service-worker-reset.v3";
+      const controlled = Boolean(navigator.serviceWorker.controller);
+      const unregister = navigator.serviceWorker.getRegistrations()
+        .then((items) => Promise.all(items.map((item) => item.unregister())))
+        .catch(() => []);
+      const clear = "caches" in window
+        ? caches.keys().then((items) => Promise.all(items.map((item) => caches.delete(item)))).catch(() => [])
+        : Promise.resolve([]);
+      Promise.all([unregister, clear]).then(() => {
+        if (controlled && sessionStorage.getItem(key) !== "done") {
+          sessionStorage.setItem(key, "done");
+          location.reload();
+          return;
+        }
+        sessionStorage.removeItem(key);
+      });
+    })();
+  </script>
+  <link rel="stylesheet" href="styles.css?v=168">
 </head>
-<body>
+<body class="guest-account">
+  <button id="mobileSidebarButton" class="mobile-sidebar-button" type="button" aria-label="Открыть меню" aria-controls="appSidebar" aria-expanded="false">
+    <span class="mobile-sidebar-glyph" aria-hidden="true"></span>
+  </button>
+  <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
+  <aside id="appSidebar" class="app-sidebar" aria-label="Навигация">
+    <button id="sidebarLogoButton" class="sidebar-brand" type="button" aria-label="Свернуть меню" aria-expanded="true">
+      <span class="sidebar-logo candelabra" aria-hidden="true">
+        <svg class="brand-logo" viewBox="0 0 566 566" fill="none"><g clip-path="url(#sidebarLogoClip)"><circle class="brand-logo-disc" cx="283" cy="283" r="283"/><circle class="brand-logo-mark-stroke" cx="283" r="263" stroke-width="40"/><rect class="brand-logo-mark-fill" x="263.5" y="0.5" width="39" height="565"/></g><defs><clipPath id="sidebarLogoClip"><path d="M0 0H566V283C566 439.297 439.297 566 283 566C126.703 566 0 439.297 0 283V0Z"/></clipPath></defs></svg>
+      </span>
+      <span class="sidebar-brand-copy"><strong>Пуля преферанса</strong></span>
+      <span class="sidebar-brand-toggle-hit" aria-hidden="true"><span class="ui-icon sidebar-panel-icon sidebar-brand-toggle-icon" data-icon="panel"></span><span class="ui-icon sidebar-mobile-close-icon" data-icon="close"></span></span>
+    </button>
+    <button id="sidebarNewGameButton" class="sidebar-nav-item sidebar-new-game" type="button" aria-label="Новая партия"><span class="sidebar-nav-icon ui-icon" data-icon="add" aria-hidden="true"></span><span class="sidebar-label">Новая партия</span></button>
+    <section class="sidebar-games" aria-labelledby="sidebarGamesTitle">
+      <div class="sidebar-section-head"><h2 id="sidebarGamesTitle">Мои игры</h2></div>
+      <p id="sidebarGamesEmpty" class="sidebar-empty">У вас нет ни одной игры.</p>
+      <ul id="sidebarGamesList" class="sidebar-games-list"></ul>
+    </section>
+    <nav class="sidebar-secondary" aria-label="Справка">
+      <button id="installAppButton" class="sidebar-nav-item sidebar-install-item" type="button" hidden aria-label="Установить на устройство"><span class="sidebar-nav-icon ui-icon" data-icon="install" aria-hidden="true"></span><span class="sidebar-label">Установить на устройство</span></button>
+      <button id="sidebarSettingsButton" class="sidebar-nav-item" type="button" aria-label="Настройки"><span class="sidebar-nav-icon ui-icon" data-icon="settings" aria-hidden="true"></span><span class="sidebar-label">Настройки</span></button>
+      <button id="sidebarRulesButton" class="sidebar-nav-item" type="button" aria-label="Правила игры"><span class="sidebar-nav-icon ui-icon" data-icon="rules" aria-hidden="true"></span><span class="sidebar-label">Правила игры</span></button>
+    </nav>
+    <div class="sidebar-profile-wrap">
+      <button id="sidebarProfileButton" class="sidebar-profile" type="button" aria-haspopup="menu" aria-expanded="false">
+        <span class="ui-icon sidebar-login-icon" data-icon="login" aria-hidden="true"></span>
+        <span id="sidebarAvatar" class="sidebar-avatar" aria-hidden="true">Г</span>
+        <span class="sidebar-profile-copy"><strong id="sidebarProfileName">Войти</strong><small id="sidebarProfileHint">Синхронизация партий</small></span>
+      </button>
+      <div id="profileMenu" class="profile-menu" role="menu" hidden>
+        <button id="profileAccountButton" type="button" role="menuitem"><span class="ui-icon" data-icon="user" aria-hidden="true"></span><span>Профиль</span></button>
+        <button id="profileSettingsButton" type="button" role="menuitem"><span class="ui-icon" data-icon="settings" aria-hidden="true"></span><span>Настройки</span></button>
+        <button id="profileSignOutButton" type="button" role="menuitem" hidden><span class="ui-icon" data-icon="logout" aria-hidden="true"></span><span>Выйти</span></button>
+      </div>
+    </div>
+  </aside>
   <header class="app-header">
     <div class="brand">
       <div class="candelabra" aria-hidden="true">
@@ -103,8 +178,8 @@
       <button id="newGameButton" class="ghost-button" type="button">Новая игра</button>
       <div class="game-actions">
         <button id="openRecordButton" class="primary-button" type="button">Добавить запись</button>
-        <button id="undoButton" class="ghost-button icon-button" type="button" title="Отменить запись" aria-label="Отменить запись">↶</button>
-        <button id="redoButton" class="ghost-button icon-button" type="button" title="Повторить запись" aria-label="Повторить запись">↷</button>
+        <button id="undoButton" class="ghost-button icon-button" type="button" title="Отменить запись" aria-label="Отменить запись"><span class="ui-icon" data-icon="undo" aria-hidden="true"></span></button>
+        <button id="redoButton" class="ghost-button icon-button" type="button" title="Повторить запись" aria-label="Повторить запись"><span class="ui-icon" data-icon="redo" aria-hidden="true"></span></button>
         <button id="resetButton" class="ghost-button" type="button">Очистить</button>
       </div>
         <button id="saveButton" class="ghost-button" type="button">Сохранить конвенцию</button>
@@ -113,151 +188,167 @@
         <input id="loadInput" type="file" accept=".json,.pref.json,.pref-convention.json">
         </label>
       <button id="reportButton" class="primary-button" type="button">Отчёт</button>
+      <button id="accountButton" class="ghost-button account-button" type="button" aria-haspopup="dialog" aria-controls="accountModal">Войти</button>
     </div>
   </header>
 
-  <main class="shell">
-    <section class="workspace">
+  <main class="shell app-main">
+    <section id="homeView" class="app-content-view home-view">
+      <div class="home-card"><div class="home-suits" aria-hidden="true"><span class="home-suit home-suit-spade">&#9824;</span><span class="home-suit home-suit-heart">&#9829;</span><span class="home-suit home-suit-diamond">&#9830;</span><span class="home-suit home-suit-club">&#9827;</span></div><h2>Пуля преферанса</h2><p>Выберите партию в меню или начните новую.</p><button id="homeNewGameButton" class="primary-button" type="button">Новая партия</button></div>
+    </section>
+    <section id="accountPage" class="app-content-view embedded-page" hidden></section>
+    <section id="settingsPage" class="app-content-view embedded-page" hidden></section>
+    <div id="newGameModal" class="modal new-game-modal" aria-hidden="true">
       <aside class="control-panel">
         <section id="setupPanel" class="panel-block">
-          <div class="section-title">
-            <span>Партия</span>
-          </div>
-          <div class="field-grid two">
+          <div class="section-title new-game-title"><span>Новая партия</span><button id="closeNewGameButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть"><span class="ui-icon" data-icon="close" aria-hidden="true"></span></button></div>
+          <div class="field-grid two new-game-fields">
             <label>
               <span>Конвенция</span>
               <select id="convention">
                 <option>Сочи</option>
-              <option>Питер</option>
+                <option>Питер</option>
+                <option>Ростов</option>
+                <option value="__custom__">Своя конвенция…</option>
               </select>
+              <small id="setupConventionSummary" class="setup-convention-summary"></small>
             </label>
             <label>
               <span>Размер пули</span>
               <input id="poolTarget" type="number" min="1" max="1000" value="20">
             </label>
-            <label class="full-row">
-              <span>Игроков</span>
-              <select id="playerCount">
-                <option>3</option>
-                <option>4</option>
-                <option>5</option>
-              </select>
-            </label>
-            <label class="full-row">
-              <span>Подсчёт очков</span>
-              <select id="scoreCountingMode">
-                <option value="live">В реальном времени</option>
-                <option value="manual">По запросу</option>
-              </select>
-            </label>
-            <label class="full-row">
+            <label>
               <span>Закрытие пули</span>
               <select id="poolClosingMode">
                 <option value="each">Каждый закрывает свою пулю</option>
                 <option value="total">Закрывается общая пуля</option>
               </select>
             </label>
-</div>
+            <label>
+              <span>Количество игроков</span>
+              <select id="playerCount">
+                <option>3</option>
+                <option>4</option>
+                <option>5</option>
+              </select>
+            </label>
+          </div>
           <div id="playersSetup" class="players-setup"></div>
-          <button id="startButton" class="primary-button wide" type="button">Начать партию</button>
+          <label class="new-game-score-mode">
+            <span>Подсчёт очков</span>
+            <select id="scoreCountingMode">
+              <option value="live">В реальном времени</option>
+              <option value="manual">По запросу</option>
+            </select>
+          </label>
+          <div class="new-game-actions"><button id="cancelNewGameButton" class="ghost-button" type="button">Отмена</button><button id="startButton" class="primary-button" type="button">Начать партию</button></div>
         </section>
       </aside>
+    </div>
 
+    <section id="gameWorkspace" class="workspace" hidden>
       <section class="score-area">
-        <section class="pool-card">
+<section class="pool-card">
           <span id="closedBadge" class="pool-progress-badge">0 из 3 закрыли</span>
           <div class="pool-sheet-wrap">
             <svg id="poolSheet" class="pool-sheet" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet"></svg>
           </div>
-          <div class="pool-actions">
+                    <div class="pool-actions">
             <button id="calculateScoresButton" class="primary-button calculate-scores-button" type="button" hidden>Посчитать очки</button>
             <button id="addPoolButton" class="primary-button add-pool-button" type="button" hidden>Добавить пулю</button>
+          </div>
+          <div class="table-actions">
+            <button id="gameActionsButton" class="table-actions-toggle" type="button" aria-label="Действия партии" aria-haspopup="menu" aria-expanded="false"><span class="ui-icon" data-icon="menu" aria-hidden="true"></span></button>
+            <div id="gameActionsMenu" class="table-actions-menu" role="menu" hidden>
+              <button id="floatingRecordButton" type="button" role="menuitem"><span class="ui-icon" data-icon="add" aria-hidden="true"></span><span>Добавить запись</span></button>
+              <button id="floatingShareButton" type="button" role="menuitem" hidden><span class="ui-icon" data-icon="share" aria-hidden="true"></span><span>Поделиться</span></button>
+              <button id="gameConventionButton" type="button" role="menuitem"><span class="ui-icon" data-icon="convention" aria-hidden="true"></span><span>Конвенция</span></button>
+              <button id="gameSeatsButton" type="button" role="menuitem" hidden><span class="ui-icon" data-icon="swap" aria-hidden="true"></span><span>Стороны игроков</span></button>
+              <button id="gameUndoButton" type="button" role="menuitem"><span class="ui-icon" data-icon="undo" aria-hidden="true"></span><span>Отменить</span></button>
+              <button id="gameRedoButton" type="button" role="menuitem"><span class="ui-icon" data-icon="redo" aria-hidden="true"></span><span>Повторить</span></button>
+              <button id="gameResetButton" type="button" role="menuitem"><span class="ui-icon" data-icon="trash" aria-hidden="true"></span><span>Очистить</span></button>
+              <button id="gameSaveButton" type="button" role="menuitem"><span class="ui-icon" data-icon="save" aria-hidden="true"></span><span>Сохранить игру</span></button>
+              <label id="gameLoadLabel" class="table-actions-file" role="menuitem" tabindex="0"><span class="ui-icon" data-icon="upload" aria-hidden="true"></span><span>Загрузить игру</span><input id="gameLoadInput" type="file" accept=".json,.pref.json,.pref-convention.json"></label>
+              <button id="gameReportButton" type="button" role="menuitem"><span class="ui-icon" data-icon="report" aria-hidden="true"></span><span>Отчёт</span></button>
+              <button id="finishGameButton" class="finish-game-button" type="button" role="menuitem" hidden><span class="ui-icon" data-icon="finish" aria-hidden="true"></span><span>Завершить досрочно</span></button>
+            </div>
+            <div id="shareQrPopover" class="share-qr-popover" role="dialog" aria-label="QR" hidden>
+              <div id="shareQrCode" class="share-qr-code" aria-hidden="true"></div>
+              <p>QR</p>
+            </div>
           </div>
         </section>
 
         <section class="data-row">
-          <div class="score-table-card">
-            <h2>Сводка</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>Игрок</th>
-                  <th>Пуля</th>
-                  <th>Гора</th>
-                  <th>Висты</th>
-                  <th>Итог</th>
-                </tr>
-              </thead>
-              <tbody id="scoreBody"></tbody>
-            </table>
-          </div>
           <div id="possibleGamesCard" class="possible-games-card" hidden>
-            <h2>Возможные игры</h2>
-            <div id="possibleGamesList" class="possible-games-list" aria-label="Возможные игры"></div>
+            <h2>&#1042;&#1086;&#1079;&#1084;&#1086;&#1078;&#1085;&#1099;&#1077; &#1080;&#1075;&#1088;&#1099;</h2>
+            <div id="possibleGamesList" class="possible-games-list" aria-label="games"></div>
+          </div>
+          <div class="score-table-card">
+            <h2>&#1057;&#1074;&#1086;&#1076;&#1082;&#1072;</h2>
+            <table><thead><tr><th>&#1048;&#1075;&#1088;&#1086;&#1082;</th><th>&#1055;&#1091;&#1083;&#1103;</th><th>&#1043;&#1086;&#1088;&#1072;</th><th>&#1042;&#1080;&#1089;&#1090;&#1099;</th><th>&#1048;&#1090;&#1086;&#1075;</th></tr></thead><tbody id="scoreBody"></tbody></table>
           </div>
           <div class="history-card">
-            <h2 class="history-title"><span>Журнал</span><span id="statusTitle">Игра до 20</span><span id="gameCaption">Пуля: Сочи / 3 игрока</span></h2>
+            <h2 class="history-title"><span>&#1046;&#1091;&#1088;&#1085;&#1072;&#1083;</span><span id="statusTitle">&#1048;&#1075;&#1088;&#1072; &#1076;&#1086; 20</span><span id="gameCaption">&#1055;&#1091;&#1083;&#1103;</span></h2>
             <p id="gameConventionDescription" class="convention-description history-convention-description"></p>
             <ol id="historyList"></ol>
           </div>
         </section>
       </section>
     </section>
-    <p id="message" class="message global-message" role="status"></p>
-    <button id="floatingShareButton" class="primary-button floating-share-button" type="button" hidden aria-label="&#1055;&#1086;&#1076;&#1077;&#1083;&#1080;&#1090;&#1100;&#1089;&#1103; &#1089;&#1089;&#1099;&#1083;&#1082;&#1086;&#1081;" title="&#1055;&#1086;&#1076;&#1077;&#1083;&#1080;&#1090;&#1100;&#1089;&#1103; &#1089;&#1089;&#1099;&#1083;&#1082;&#1086;&#1081;">
-      <svg class="floating-share-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M18 16a3 3 0 0 0-2.18.94L8.91 13.5a3.06 3.06 0 0 0 0-3l6.91-3.44A3 3 0 1 0 15 5a3.1 3.1 0 0 0 .09.72L8.18 9.16a3 3 0 1 0 0 5.68l6.91 3.44A3 3 0 1 0 18 16Z"/>
-      </svg>
-    </button>
-    <div id="shareQrPopover" class="share-qr-popover" role="dialog" aria-label="QR-код ссылки игры" hidden>
-      <div id="shareQrCode" class="share-qr-code" aria-hidden="true"></div>
-      <p>Наведите камеру на QR, чтобы открыть игру.</p>
-    </div>
-
-    <button id="floatingRecordButton" class="primary-button floating-record-button" type="button" aria-label="&#1044;&#1086;&#1073;&#1072;&#1074;&#1080;&#1090;&#1100; &#1079;&#1072;&#1087;&#1080;&#1089;&#1100;">+</button>
+    <div id="message" class="global-message toast-region" role="region" aria-label="Уведомления" aria-live="polite"></div>
   </main>
   <div id="colorSettingsDrawer" class="settings-drawer" aria-hidden="true">
     <div class="settings-drawer-panel" role="dialog" aria-modal="true" aria-labelledby="colorSettingsTitle">
-      <div class="modal-head">
+      <div class="modal-head settings-page-head">
         <div>
           <p>Внешний вид</p>
           <h2 id="colorSettingsTitle">Настройки</h2>
         </div>
-        <button id="closeSettingsButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
-          <svg class="close-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 18 18M18 6 6 18"/></svg>
-        </button>
+        <button id="closeSettingsButton" class="settings-back-button" type="button" aria-label="Назад"><span class="ui-icon" data-icon="back" aria-hidden="true"></span><span>Назад</span></button>
       </div>
       <div class="settings-drawer-content">
         <div class="mode-setting">
         <span>Тема</span>
         <div class="theme-segment" role="group" aria-label="Тема интерфейса">
-          <button id="lightModeButton" type="button" aria-pressed="true">Light</button>
-          <button id="darkModeButton" type="button" aria-pressed="false">Dark</button>
+          <button id="lightModeButton" type="button" aria-pressed="true"><span class="ui-icon theme-segment-icon" data-icon="themeLight" aria-hidden="true"></span><span>Light</span></button>
+          <button id="darkModeButton" type="button" aria-pressed="false"><span class="ui-icon theme-segment-icon" data-icon="themeDark" aria-hidden="true"></span><span>Dark</span></button>
         </div>
       </div>
       <div class="color-settings-section">
-        <h3>Цвета хедера</h3>
+        <h3>Цвета сайдбара</h3>
         <div class="color-settings-grid">
           <label class="color-field">
-            <span>Цвет хедера</span>
+            <span>Цвет сайдбара</span>
             <input id="headerColor" type="color" value="#ffffff">
           </label>
           <label class="color-field">
-            <span>Кнопки в хедере</span>
+            <span>Кнопки в сайдбаре</span>
             <input id="headerButtonColor" type="color" value="#2b313a">
           </label>
           <label class="color-field">
-            <span>Текст кнопок хедера</span>
+            <span>Текст кнопок сайдбара</span>
             <input id="headerButtonTextColor" type="color" value="#ffffff">
           </label>
           <label class="color-field">
-            <span>Текст хедера</span>
+            <span>Текст сайдбара</span>
             <input id="headerTextColor" type="color" value="#23282f">
           </label>
         </div>
       </div>
       <div class="color-settings-section">
         <h3>Настройки поля</h3>
+        <div class="field-settings-layout">
+          <figure class="table-settings-preview" aria-labelledby="tableSettingsPreviewTitle">
+            <figcaption id="tableSettingsPreviewTitle">Предпросмотр игрового стола</figcaption>
+            <div class="table-settings-preview-surface">
+              <span id="tableSettingsPreviewBadge" class="pool-progress-badge table-settings-preview-badge" aria-hidden="true"></span>
+              <div class="table-settings-preview-sheet-wrap">
+                <svg id="tableSettingsPreviewSheet" class="pool-sheet table-settings-preview-sheet" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Уменьшенная копия игрового стола"></svg>
+              </div>
+              <span class="table-settings-preview-menu" aria-hidden="true"><span class="ui-icon" data-icon="menu"></span></span>
+            </div>
+          </figure>
         <div class="color-settings-grid">
           <label class="color-field">
             <span>Цвет кнопок</span>
@@ -269,7 +360,7 @@
           </label>
           <label class="color-field">
             <span>Цвет фона</span>
-            <input id="backgroundColor" type="color" value="#ffffff">
+            <input id="backgroundColor" type="color" value="#f0f2f5">
           </label>
           <label class="color-field">
             <span>Цвет стола</span>
@@ -318,7 +409,7 @@
               <span class="table-image-empty">Перетащите картинку сюда или выберите файл</span>
               <span id="tableImagePreview" class="table-image-preview" hidden>
                 <img id="tableImagePreviewImg" alt="Превью фона стола">
-                <span id="removeTableImageButton" class="table-image-remove" role="button" tabindex="0" aria-label="Удалить фон стола">×</span>
+                <span id="removeTableImageButton" class="table-image-remove" role="button" tabindex="0" aria-label="Удалить фон стола"><span class="ui-icon" data-icon="close" aria-hidden="true"></span></span>
               </span>
             </button>
             <input id="tableImageInput" class="visually-hidden" type="file" accept="image/png,image/jpeg">
@@ -327,12 +418,12 @@
           </div>
 
         </div>
+        </div>
       </div>
 
         <button id="resetColorSettingsButton" class="primary-button color-reset-button" type="button" disabled>Сброс настроек</button>
       </div>
       <div id="installAppFooter" class="settings-drawer-footer">
-        <button id="installAppButton" class="primary-button install-app-button" type="button" hidden>📲 Установить на устройство</button>
         <div class="settings-drawer-credits">
           <span>© Матвей Матвеев</span>
           <a href="mailto:m@mathfewmatthews.com">m@mathfewmatthews.com</a>
@@ -349,7 +440,7 @@
           <strong id="paletteTargetLabel">Выберите настройку цвета</strong>
         </div>
         <button id="closePaletteButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
-          <svg class="close-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 18 18M18 6 6 18"/></svg>
+          <span class="ui-icon" data-icon="close" aria-hidden="true"></span>
         </button>
       </div>
       <label class="palette-hex-field">
@@ -368,7 +459,7 @@
           <h2 id="conventionSettingsTitle">Настройки конвенции</h2>
         </div>
         <button id="closeConventionButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
-          <svg class="close-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 18 18M18 6 6 18"/></svg>
+          <span class="ui-icon" data-icon="close" aria-hidden="true"></span>
         </button>
       </div>
 <div class="convention-panel-body">
@@ -517,14 +608,18 @@
               </select>
             </label>
             <label>
-              <span>Писать в пулю за 0 взяток<small>Если игрок на распасах не взял ни одной взятки, записать ему в пулю стоимость текущего уровня распасов.</small></span>
-              <input data-convention-setting="raspassZeroTricksPool" type="checkbox">
+              <span>Очков в пулю за 0 взяток<small>Фиксированная награда игроку без взяток. Не зависит от стоимости и прогрессии распасов; 0 отключает запись.</small></span>
+              <input data-convention-setting="raspassZeroTricksPoolPoints" type="number" min="0" max="100" step="1" inputmode="numeric">
             </label>
             <label class="settings-comments">
               <span>Комментарий<small>Дополнительные договорённости по конвенции, которые не покрыты полями выше.</small></span>
               <textarea data-convention-setting="notes" rows="4"></textarea>
             </label>
             </div>
+          </div>
+          <div class="convention-actions">
+            <button id="cancelConventionButton" class="ghost-button" type="button">Отмена</button>
+            <button id="saveConventionButton" class="primary-button" type="button">Сохранить</button>
           </div>
     </section>
   </div>
@@ -537,7 +632,7 @@
           <h2 id="recordTitle">Тип записи</h2>
         </div>
         <button id="closeRecordButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
-          <svg class="close-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 18 18M18 6 6 18"/></svg>
+          <span class="ui-icon" data-icon="close" aria-hidden="true"></span>
         </button>
       </div>
 
@@ -587,7 +682,10 @@
         </div>
 
         <div id="misereCardsPanel" class="misere-cards-panel" hidden>
-          <h4>Карты играющего</h4>
+          <div class="misere-cards-head">
+            <h4>Карты играющего</h4>
+            <span id="misereCardsCounter" class="misere-cards-counter">0 из 10 · можно пропустить</span>
+          </div>
           <div class="misere-card-row">
             <span>♠️</span>
             <div class="misere-card-buttons">
@@ -674,9 +772,18 @@
 
       <section class="wizard-step" data-step="3" hidden>
         <h3>Карты мизера</h3>
-        <div id="misereReviewPanel" class="misere-review-panel">
-          <h4>Карты в игре</h4>
-          <div id="misereReviewCards" class="misere-review-cards"></div>
+        <div class="misere-review-layout">
+          <aside class="misere-review-player" aria-label="Играющий на мизере">
+            <h4>Играет</h4>
+            <div id="misereReviewPlayers" class="choice-strip"></div>
+          </aside>
+          <div id="misereReviewPanel" class="misere-review-panel">
+            <div class="misere-cards-head misere-review-head">
+              <h4>Карты в игре</h4>
+              <span id="misereReviewHint" class="misere-cards-counter misere-review-hint" hidden>Карты игрока не указаны</span>
+            </div>
+            <div id="misereReviewCards" class="misere-review-cards"></div>
+          </div>
         </div>
       </section>
 
@@ -686,7 +793,7 @@
           <div class="round-head">
             <span>Игрок</span>
             <span id="roundRoleColumn">Вист</span>
-            <span>Взятки</span>
+            <span id="roundTrickColumn">Взятки</span>
           </div>
           <div id="roundRows" class="round-rows"></div>
         </div>
@@ -726,6 +833,123 @@
     </div>
   </div>
 
+  <div id="renameGameModal" class="modal app-confirm-modal" aria-hidden="true">
+    <form id="renameGameForm" class="confirm-panel app-confirm-panel" role="dialog" aria-modal="true" aria-labelledby="renameGameTitle">
+      <p class="confirm-brand">Пуля преферанса</p>
+      <h2 id="renameGameTitle">Переименовать партию</h2>
+      <label class="rename-game-field"><span>Название</span><input id="renameGameInput" maxlength="80" autocomplete="off" required></label>
+      <div class="confirm-actions">
+        <button id="cancelRenameGameButton" class="ghost-button" type="button">Отмена</button>
+        <button class="primary-button" type="submit">Сохранить</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="accountModal" class="modal account-modal" aria-hidden="true">
+    <section class="modal-panel account-panel" role="dialog" aria-modal="true" aria-labelledby="accountTitle">
+      <div class="modal-head">
+        <div>
+          <p>Синхронизация между устройствами</p>
+          <h2 id="accountTitle">Вход</h2>
+        </div>
+        <button id="closeAccountButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
+          <span class="ui-icon" data-icon="close" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="account-content">
+        <div id="accountLoading" class="account-loading" role="status">Подключаем безопасную гостевую сессию…</div>
+        <button id="retryAccountButton" class="ghost-button account-retry-button" type="button" hidden>Повторить подключение</button>
+
+        <section id="accountGuestView" class="account-view" hidden>
+          <p id="accountIntro" class="account-intro">Играть можно без регистрации. Вход нужен, чтобы видеть свои партии на разных устройствах.</p>
+          <button id="googleSignInButton" class="google-sign-in gsi-material-button" type="button">
+            <span class="gsi-material-button-state" aria-hidden="true"></span>
+            <span class="gsi-material-button-content-wrapper">
+              <span class="gsi-material-button-icon" aria-hidden="true">
+                <img class="google-mark" src="icons/google-g.svg" alt="">
+              </span>
+              <span class="gsi-material-button-contents">Продолжить через Google</span>
+            </span>
+          </button>
+          <div class="account-divider"><span>или по почте</span></div>
+          <form id="emailAuthForm" class="account-form">
+            <label>
+              <span>Email</span>
+              <input id="accountEmail" type="email" inputmode="email" autocomplete="email" required>
+            </label>
+            <label id="accountPasswordField">
+              <span>Пароль</span>
+              <input id="accountPassword" type="password" autocomplete="current-password" minlength="10" required>
+            </label>
+            <div class="account-form-actions">
+              <button id="emailSignInButton" class="primary-button" type="submit">Войти</button>
+            </div>
+            <button id="emailRegisterButton" class="text-button account-mode-link" type="button">Создать аккаунт</button>
+            <button id="passwordResetButton" class="text-button" type="button">Забыли пароль?</button>
+          </form>
+        </section>
+
+        <section id="accountVerificationView" class="account-view" hidden>
+          <div id="emailVerificationNotice" class="account-notice">
+            <p>Мы отправили ссылку для подтверждения на <strong id="verificationEmail"></strong>.</p>
+            <p>После подтверждения вернитесь в приложение — синхронизация включится автоматически.</p>
+            <div class="account-inline-actions">
+              <button id="resendVerificationButton" class="primary-button" type="button">Отправить повторно</button>
+              <button id="verificationSignOutButton" class="ghost-button" type="button">Выйти</button>
+            </div>
+          </div>
+        </section>
+
+        <section id="accountUserView" class="account-view account-user-layout" hidden>
+          <nav class="account-inner-nav" aria-label="Разделы профиля" role="tablist">
+            <button id="accountOverviewTab" class="is-active" type="button" role="tab" aria-selected="true">Аккаунт</button>
+            <button id="accountGamesTab" type="button" role="tab" aria-selected="false">Мои партии</button>
+          </nav>
+          <div id="accountOverviewSection" class="account-inner-section">
+          <div class="account-profile">
+            <img id="accountAvatar" alt="" referrerpolicy="no-referrer" hidden>
+            <div>
+              <strong id="accountDisplayName">Пользователь</strong>
+              <span id="accountEmailLabel"></span>
+            </div>
+          </div>
+          <form id="accountProfileForm" class="account-profile-form">
+            <label><span>Имя</span><input id="accountFirstName" autocomplete="given-name"></label>
+            <label><span>Фамилия</span><input id="accountLastName" autocomplete="family-name"></label>
+            <div class="account-inline-actions"><button id="saveAccountProfileButton" class="primary-button" type="submit">Сохранить</button><button id="cancelAccountProfileButton" class="ghost-button" type="button">Отмена</button></div>
+          </form>
+          <div class="account-footer-actions">
+            <button id="signOutButton" class="ghost-button" type="button">Выйти</button>
+            <button id="deleteAccountButton" class="text-button" type="button">Удалить аккаунт</button>
+          </div>
+          </div>
+
+          <div id="accountGamesSection" class="account-inner-section" hidden>
+          <section class="account-stats" aria-labelledby="accountStatsTitle"><h3 id="accountStatsTitle">Результаты завершённых партий</h3><div id="accountStatsSummary" class="account-stats-grid"></div><div id="accountStatsBreakdown"></div></section>
+          <section id="myGamesSection" class="my-games-section">
+            <div class="account-section-title">
+              <h3>Мои партии</h3>
+            </div>
+            <p id="myGamesEmpty" class="account-muted">Сохранённых партий пока нет.</p>
+            <ul id="myGamesList" class="my-games-list"></ul>
+          </section>
+
+          <section id="legacyImportSection" class="legacy-import-section" hidden>
+            <h3>Партии на этом устройстве</h3>
+            <p class="account-muted">Отметьте партии, которые нужно добавить в аккаунт. Игровые записи не изменятся.</p>
+            <div id="legacyGamesList" class="legacy-games-list"></div>
+            <button id="importLegacyGamesButton" class="ghost-button" type="button">Добавить выбранные</button>
+          </section>
+
+          </div>
+        </section>
+
+        <p id="accountMessage" class="account-message" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+  </div>
+
   <div id="addPoolModal" class="modal add-pool-modal" aria-hidden="true">
     <div class="confirm-panel" role="dialog" aria-modal="true" aria-labelledby="addPoolTitle">
       <h2 id="addPoolTitle">Добавить пулю</h2>
@@ -749,49 +973,152 @@
           <h2 id="rulesTitle">Правила игры</h2>
         </div>
         <button id="closeRulesButton" class="ghost-button icon-button close-button" type="button" aria-label="Закрыть">
-          <svg class="close-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6 18 18M18 6 6 18"/></svg>
+          <span class="ui-icon" data-icon="close" aria-hidden="true"></span>
         </button>
       </div>
-      <div class="rules-content">
-        <section>
-          <h3>Цель</h3>
-          <p>Преферанс — игра на взятки. Игроки стараются выполнять заказанные обязательства и получать положительный итоговый счёт. В партии ведут три основные записи: пулю, гору и висты. Пуля показывает сыгранные обязательства, гора — штрафы, висты — расчёты между игроками.</p>
+      <nav class="rules-nav" aria-label="Разделы правил">
+        <a href="#rules-minute">За минуту</a><a href="#rules-deal">Ход сдачи</a><a href="#rules-record">Запись</a><a href="#rules-examples">Примеры</a><a href="#rules-glossary">Словарь</a>
+      </nav>
+      <div class="rules-content novice-rules">
+        <section id="rules-current-party" class="rules-current-party" aria-live="polite">
+          <h3>Правила текущей партии</h3><div id="currentConventionRules"></div>
         </section>
-        <section>
-          <h3>Ход партии</h3>
-          <p>Каждая сдача начинается с раздачи карт и торговли. Игроки по очереди называют игру, которую готовы сыграть, или пасуют. Победитель торговли становится играющим, берёт прикуп, сносит две карты и объявляет окончательный заказ. После розыгрыша взятки записываются в пулю, гору и висты.</p>
+        <section class="rules-lead">
+          <h3 id="rules-minute">Преферанс за минуту</h3>
+          <p><strong>Цель:</strong> точно выполнить взятое обязательство, избегать штрафов и закончить партию с лучшим итогом. Совет «всегда играть» неверен: иногда риск штрафа за недобор дороже, чем будущие распасы.</p>
+          <p><strong>Карта</strong> имеет <strong>масть</strong> и достоинство. <strong>Козырь</strong> — масть, которая старше остальных. <strong>Взятка</strong> — по одной карте каждого участника за круг. <strong>Прикуп</strong> — две отдельные карты; <strong>снос</strong> — две карты, которые победитель торговли убирает из руки. <strong>Контракт</strong> — обещание взять определённое число взяток. Его выполняет <strong>играющий</strong>, а <strong>вистующий</strong> защищается против него.</p>
+          <div class="rules-goal-grid">
+            <article><strong>Обычная игра</strong><span>Заказать 6–10 взяток и взять не меньше заказа.</span></article>
+            <article><strong>Мизер</strong><span>Не взять ни одной взятки.</span></article>
+            <article><strong>Распасы</strong><span>Взять меньше взяток, чем соперники.</span></article>
+          </div>
         </section>
-        <section>
-          <h3>Ход при контракте</h3>
-          <p>В обычной игре играющий заказывает контракт от 6 до 10 взяток и должен взять не меньше заявленного. Остальные игроки решают, вистовать или пасовать. Если играющий выполнил контракт, он пишет стоимость игры в пулю, а вистующие получают висты за свои взятки. Если контракт не выполнен, играющий получает штраф в гору за недобор.</p>
-          <p>Стандартная стоимость игр неизменна: 6 — 2, 7 — 4, 8 — 6, 9 — 8, 10 — 10. Конвенция может менять множители штрафов и вистов, но не базовую стоимость контрактов.</p>
+
+        <details open><summary>Колода и старшинство карт</summary>
+          <p>Используются 32 карты: 7, 8, 9, 10, валет, дама, король и туз каждой масти. Старшинство от младшей к старшей: 7–8–9–10–валет–дама–король–туз.</p>
+          <div class="rules-card-hand rules-rank-hand" data-rules-cards="♠ 7,♠ 8,♠ 9,♠ 10,♠ J,♠ Q,♠ K,♠ A" aria-label="Все восемь карт пик от семёрки до туза"></div>
+        </details>
+        <details open><summary>Что такое взятка</summary>
+          <p>Первый игрок задаёт масть. Остальные обязаны ходить в неё, если могут. Если нужной масти нет, при наличии козыря кладут козырь; если нет и козыря — любую карту. Взятку берёт старший козырь, а без козыря — старшая карта масти первого хода.</p>
+          <div class="rules-trick-examples">
+            <article><div class="rules-card-hand" data-rules-cards="♥ 10,♥ A,♥ 7" aria-label="Туз червей берёт взятку"></div><strong>Старшая карта масти</strong><span>Ход с десятки червей. Все положили черву, поэтому взятку берёт туз.</span></article>
+            <article><div class="rules-card-hand" data-rules-cards="♣ A,♣ 7,♠ 7" aria-label="Семёрка козырей берёт взятку у туза треф"></div><strong>Козырь</strong><span>Ход с туза треф. У третьего игрока нет треф, и даже семёрка козырей берёт взятку.</span></article>
+            <article><div class="rules-card-hand" data-rules-cards="♦ Q,♦ K,♥ A" aria-label="Король бубен берёт взятку, туз червей не участвует"></div><strong>Масть первого хода</strong><span>Ход с дамы бубен. Король бубен старше; туз другой некозырной масти взятку не берёт.</span></article>
+          </div>
+        </details>
+        <section id="rules-deal">
+          <h3>Как проходит сдача</h3>
+          <p><strong>Раздача → торговля → прикуп → снос → заказ → вист или пас → десять взяток → запись.</strong></p>
+          <ol class="rules-steps">
+            <li><strong>Раздача.</strong> Каждый получает по 10 карт, ещё две карты составляют прикуп.</li>
+            <li><strong>Торговля.</strong> Игроки повышают заказ или говорят «пас». Если пасуют все, начинаются распасы.</li>
+            <li><strong>Прикуп и снос.</strong> Победитель торговли открывает две карты прикупа, добавляет их в руку, затем сносит любые две.</li>
+            <li><strong>Заказ.</strong> Играющий объявляет окончательный контракт: 6–10 взяток с козырем или без козыря.</li>
+            <li><strong>Решение защитников.</strong> Соперники выбирают вист, пас или разрешённый конвенцией полвиста.</li>
+            <li><strong>Розыгрыш.</strong> Игроки по очереди кладут карту в масть. Старшая карта масти хода или козырь берёт взятку.</li>
+            <li><strong>Запись.</strong> Результат сдачи попадает в пулю, гору и висты, а приложение пересчитывает итог.</li>
+          </ol>
         </section>
-        <section>
-          <h3>Распасы</h3>
-          <p>На распасах нет играющего, контракта и вистующих: каждый играет сам за себя и старается взять как можно меньше взяток. Обычно каждая взятка на распасах записывается в гору, а цена и прогрессия распасов задаются конвенцией.</p>
+
+        <details><summary>Торговля и прикуп</summary><p>Начальная заявка — «6». Следующая заявка должна быть старше по числу взяток или масти. Пасовавший больше не торгуется. Победитель не может заказать игру ниже своей последней заявки.</p></details>
+        <details open id="rules-trick-game"><summary>Игра на взятки</summary>
+          <p>Контракт 6 выполнен и с шестью, и с семью взятками: лишняя взятка не увеличивает стоимость игры, но уменьшает число взяток защитников. Пять взяток на контракте 6 — ремиз и штраф за одну недостающую.</p>
+          <p class="rules-note"><strong>Сталинград</strong> — договорное правило для контракта <strong>6 пик</strong>: оба защитника обязаны сказать «вист», поэтому игра проходит стоя. Отказаться от защиты пасом или полвистом нельзя. Правило действует только тогда, когда о нём договорились до начала партии.</p>
+          <p class="rules-note"><strong>Уход без трёх</strong> — сокращённая запись несыгранного контракта, когда играющий признаёт ремиз в три взятки и сдачу можно завершить без розыгрыша. Это не отдельный контракт: приложение записывает результат обычной игры с недобором трёх взяток.</p>
+        </details>
+        <details open id="rules-whist-methods"><summary>Вист, пас, полвиста и способ розыгрыша</summary>
+          <p><strong>Вист</strong> означает участие в защите и ответственность за обязательное число взяток. <strong>Пас</strong> снимает эту обязанность. <strong>Полвиста</strong> — разрешённая некоторыми правилами запись половины стоимости без розыгрыша; если выбран полвист, второму защитнику не требуется отдельно оставлять вист.</p>
+          <div class="rules-comparison-grid">
+            <article><strong>Вист стоя (втёмную)</strong><p>Карты защитников остаются закрытыми, и каждый играет только своей рукой. Если вистуют оба защитника, розыгрыш обычно проходит стоя. Когда вистующий один, он может выбрать этот более рискованный закрытый вариант.</p></article>
+            <article><strong>Вист лёжа (всветлую)</strong><p>Если вистующий один, он может открыть обе защитные руки и разыгрывать их сам против играющего. Карты открывают до первого хода защитника; если первый ход принадлежит играющему — после его первого хода.</p></article>
+            <article><strong>Что меняется в записи</strong><p>«Стоя» и «лёжа» описывают способ розыгрыша, а не отдельный контракт. Висты за взятки и возможный штраф за недобор считают по выбранной конвенции.</p></article>
+          </div>
+        </details>
+        <details open><summary>Распасы</summary><p>Когда все пасуют в торговле, каждый играет за себя и стремится взять как можно меньше. Ноль взяток — лучший результат; одна обычно дешевле трёх. Цена может расти по прогрессии, поэтому решение торговаться зависит от риска ремиза и текущей цены распасов.</p><div class="rules-card-hand" data-rules-cards="♠ 7,♠ 8,♠ 9,♣ 7,♣ 8,♣ 9,♦ 7,♦ 8,♥ 7,♥ 8" aria-label="Полная рука из десяти невысоких карт для распасов"></div></details>
+        <details open><summary>Мизер</summary><p>Играющий обязуется не взять ни одной взятки, козыря нет. Ноль — успешный мизер и запись 10 в пулю. Одна или несколько взяток — штраф за каждую. Опасны старшие карты, короткие масти без безопасного сноса и «паровозы», которые защита может заставить брать подряд.</p><div class="rules-card-hand" data-rules-cards="♠ 7,♠ 8,♣ 7,♣ 9,♦ 7,♦ 8,♦ 10,♥ 7,♥ 9,♥ J" aria-label="Пример десяти карт для мизера"></div></details>
+        <section id="rules-examples">
+          <h3>Примеры решений</h3>
+          <div class="rules-comparison-grid">
+            <article class="rules-good"><strong>Выполнить контракт</strong><p>Даже ровно заказанное число взяток даёт полную запись игры в пулю.</p></article>
+            <article class="rules-neutral"><strong>Взять лишнюю</strong><p>Безопасно, но обычно не приносит играющему дополнительных очков сверх стоимости заказа.</p></article>
+            <article class="rules-bad"><strong>Недобрать одну</strong><p>Это ремиз: вместо записи в пулю появляется штраф в гору, а защитники получают висты.</p></article>
+            <article class="rules-bad"><strong>Взять на распасах</strong><p>Каждая взятка обычно увеличивает гору. Ноль взяток — лучший результат.</p></article>
+          </div>
+          <p class="rules-note">Сравнивайте две цены: возможный ремиз на контракте и стоимость взяток на распасах с текущей прогрессией. Универсального ответа «играть» или «пасовать» нет.</p>
         </section>
+
         <section>
-          <h3>Мизер</h3>
-          <p>В мизере играющий обязуется не взять ни одной взятки. Мизер имеет стандартную стоимость 10. В мизере нет вистующих: остальные игроки участвуют в розыгрыше, но не получают вист за взятки. Если играющий не взял взяток, он пишет мизер в пулю; каждая взятая им взятка считается ремизом и даёт штраф в гору.</p>
+          <h3>Обычная игра: контракты 6–10</h3>
+          <div class="rules-example">
+            <div class="rules-card-hand" data-rules-cards="♠ A,♠ K,♠ 8,♠ 7,♥ A,♥ K,♥ Q,♥ J,♣ K,♣ Q" aria-label="Полная рука для контракта шесть с четырьмя козырями, длинной червой и марьяжем треф"></div>
+            <div><strong>Пример руки на «6 пик»</strong><p><strong>Четыре козыря</strong> дают контроль: туз и король пик — две старшие взятки, младшие козыри помогают выбить козыри соперников. После этого <strong>длинная черва</strong> туз–король–дама–валет может дать ещё четыре взятки. <strong>Марьяж</strong> король–дама треф — дополнительный шанс: после выхода туза одна из фигур может стать старшей. Это оценка до розыгрыша, а не автоматическая гарантия.</p></div>
+          </div>
+          <div class="rules-trick-count" aria-label="Пример предварительного подсчёта взяток"><span><strong>2</strong> старших козыря</span><span><strong>4</strong> карты длинной масти</span><span><strong>+1?</strong> марьяж</span><span class="is-total"><strong>6+</strong> ожидаемых взяток</span></div>
+          <p>Стандартная стоимость: 6 — 2, 7 — 4, 8 — 6, 9 — 8, 10 — 10. Выполненная игра записывается в пулю. За недобор играющий пишет стоимость игры в гору за каждую недостающую взятку с учётом конвенции.</p>
+          <p><strong>Вистующие</strong> берут на себя обязанность защищаться и получают висты за взятки против играющего. Если обязательный минимум не взят, возможен штраф за недобор виста. Пасующий обычно не отвечает за вист, кроме специальных правил конвенции.</p>
         </section>
+
         <section>
-          <h3>Паровоз в мизере</h3>
-          <p>Паровозом называют ситуацию, когда играющий в мизере вынужден брать серию взяток подряд или почти подряд из-за расположения старших карт и выходов соперников. Такие карты удобно фиксировать перед записью хода, чтобы не держать их отдельно на бумаге и потом понимать, почему мизер был сыгран или провален.</p>
+          <h3>Мизер: ни одной взятки</h3>
+          <div class="rules-example">
+            <div class="rules-card-hand" data-rules-cards="♠ 7,♠ 8,♣ 7,♣ 9,♦ 7,♦ 8,♦ 10,♥ 7,♥ 9,♥ J" aria-label="Полная рука сыгранного мизера"></div>
+            <div><strong>Пример успешного розыгрыша</strong><p>В руке нет тузов, королей и дам; младшие карты разнесены по мастям. Играющий всё равно следит за выходами: валета червей нужно отдать под более старшую черву, а десятку бубен — пока у защиты остаются дама, король или туз.</p></div>
+          </div>
+          <div class="rules-played-example">
+            <article><div class="rules-card-hand" data-rules-cards="♥ A,♥ 7,♥ K" aria-label="Семёрка червей отдана под туза"></div><span>Играющий кладёт ♥7 — взятка остаётся у защиты.</span></article>
+            <article><div class="rules-card-hand" data-rules-cards="♣ K,♣ 7,♣ A" aria-label="Семёрка треф отдана под туза"></div><span>♣7 уходит между королём и тузом — снова без взятки.</span></article>
+            <article><div class="rules-card-hand" data-rules-cards="♦ Q,♦ 8,♦ K" aria-label="Восьмёрка бубен отдана под короля"></div><span>♦8 не становится старшей; остальные ходы разыгрываются так же.</span></article>
+          </div>
+          <p class="rules-result"><strong>Итог десяти ходов: 0 взяток у играющего — мизер сыгран.</strong> Например, защитники взяли 6 и 4; их распределение не меняет успех мизера.</p>
+          <p>Успешный мизер стоит 10 и записывается в пулю. Любая взятка означает ремиз и штраф в гору. Вистующих на мизере нет: двое остальных только разыгрывают защиту.</p>
+          <p>В мастере записи можно сначала отметить известные карты играющего, а на следующем шаге зачеркнуть вышедшие. Это памятка для разбора сдачи и не меняет арифметику счёта.</p>
         </section>
+
         <section>
-          <h3>Запись очков</h3>
-          <p>Пуля, гора и висты пересчитываются в итоговый счёт. Положительный результат дают закрытая пуля и полученные висты; гора уменьшает итог. При ручном подсчёте можно откладывать итоговый расчёт до нужного момента, но сами записи ходов сохраняются в журнале.</p>
+          <h3>Распасы: чем меньше, тем лучше</h3>
+          <div class="rules-example">
+            <div class="rules-card-hand" data-rules-cards="♠ 7,♠ 8,♠ 9,♣ 7,♣ 8,♣ 9,♦ 7,♦ 8,♥ 7,♥ 8" aria-label="Полная рука для распасов из десяти младших карт"></div>
+            <div><strong>Пример руки, с которой выгоднее пасовать</strong><p>Десять карт невысокие, нет тузов, королей, дам и валетов. Расклад 3–3–2–2 не гарантирует ноль, но снижает риск вынужденно взять старшей картой. На такой руке безопасный распас часто разумнее сомнительного контракта.</p></div>
+          </div>
+          <p class="rules-result"><strong>Пример результата распаса: 0–4–6.</strong> Первый игрок не взял ничего и получает лучший результат сдачи; остальные записывают стоимость своих четырёх и шести взяток по выбранной конвенции.</p>
+          <p>Цена одной взятки, открытие прикупа, запись за ноль и рост цены при следующих распасах зависят от конвенции. Поэтому перед партией важно договориться, играете ли вы Сочи, Питер, Ростов или собственный вариант.</p>
         </section>
-        <section>
-          <h3>Конвенция</h3>
-          <p>Конвенция задаёт договорённости записи: множители штрафов и вистов, цену распасов, жлобский вист, правила прикупа и распределение штрафов. Она не меняет базовую стоимость игр и мизера.</p>
+
+        <section id="rules-record">
+          <h3>Пуля, гора, висты и итог</h3>
+          <div class="rules-score-grid">
+            <article><strong>Пуля</strong><span>Положительная запись за выполненные игры и успешный мизер. Партия идёт до согласованного размера пули.</span></article>
+            <article><strong>Гора</strong><span>Штрафная запись за ремизы и взятки на распасах. Чем меньше гора, тем лучше.</span></article>
+            <article><strong>Висты</strong><span>Личные записи одного игрока на другого: кто сколько заработал защитой или компенсацией. При финальном расчёте они превращаются в итоговые очки.</span></article>
+          </div>
+          <p>В конце пуля и гора сравниваются между игроками, затем добавляются взаимные висты. Поэтому одна запись сама по себе ещё не равна итоговому выигрышу. Сумма итогов всех игроков равна нулю: выигрыш одних соответствует проигрышу других.</p>
         </section>
+
+        <section id="rules-glossary">
+          <h3>Словарь</h3>
+          <dl class="rules-glossary">
+            <div><dt>Взятка</dt><dd>Карты, сыгранные всеми участниками за один круг; её получает старшая карта по правилам хода.</dd></div>
+            <div><dt>Контракт</dt><dd>Обязательство играющего взять не меньше 6–10 взяток с выбранным козырем или без козыря.</dd></div>
+            <div><dt>Играющий</dt><dd>Победитель торговли, который объявил контракт или мизер.</dd></div>
+            <div><dt>Прикуп</dt><dd>Две закрытые карты, которые получает победитель торговли перед окончательным заказом.</dd></div>
+            <div><dt>Вист</dt><dd>Решение защитника играть против контракта и отвечать за необходимое число взяток.</dd></div>
+            <div><dt>Вист стоя</dt><dd>Закрытый розыгрыш защиты: руки защитников не открываются, каждый играет своими картами.</dd></div>
+            <div><dt>Вист лёжа</dt><dd>Открытый розыгрыш: единственный вистующий видит обе защитные руки и разыгрывает их против играющего.</dd></div>
+            <div><dt>Сталинград</dt><dd>Договорённость, по которой на контракте 6 пик оба защитника обязаны вистовать; розыгрыш идёт стоя.</dd></div>
+            <div><dt>Полвиста</dt><dd>Упрощённая запись половины стоимости в разрешённых случаях; фактического розыгрыша при ней нет.</dd></div>
+            <div><dt>Ремиз</dt><dd>Невыполненное обязательство: недобор играющего, недостаток взяток у вистующих или взятка на мизере.</dd></div>
+            <div><dt>Пас</dt><dd>Отказ повышать торговлю или участвовать в вистовании.</dd></div>
+            <div><dt>Конвенция</dt><dd>Набор договорённостей о записи: цена распасов, ответственность, помощь при закрытии пули и другие варианты правил.</dd></div>
+          </dl>
+        </section>
+        <section><h3>Как записывать результат в приложении</h3><ol class="rules-steps"><li>Нажмите «Добавить запись» или карточку нужного типа.</li><li>Выберите играющего, контракт и решения защитников.</li><li>Укажите фактические взятки; сумма должна соответствовать десяти, кроме записи полвиста без розыгрыша.</li><li>На мизере можно отметить карты руки играющего (до десяти) и затем зачёркивать вышедшие — этот шаг необязателен и не влияет на счёт.</li><li>Проверьте запись в журнале, сводке и на листе; ошибку можно отменить из меню партии.</li></ol></section>
+        <footer class="rules-sources"><p>Сверено с <a href="https://www.pocketpref.ru/pref/rules/rules.phtml" target="_blank" rel="noreferrer">Кодексом преферанса</a>, <a href="https://preferans.games/rules/" target="_blank" rel="noreferrer">общими правилами</a> и <a href="https://pref-game1.narod.ru/rules_all.htm" target="_blank" rel="noreferrer">классической записью</a>.</p></footer>
       </div>
     </div>
   </div>
 
   <script src="firebase-config.js"></script>
   <script src="qr-creator.js?v=57"></script>
-  <script type="module" src="app.js?v=88"></script>
+  <script type="module" src="app.js?v=168"></script>
 </body>
 </html>

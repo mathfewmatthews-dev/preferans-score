@@ -1,13 +1,16 @@
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
+
+const rootDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig({
   build: {
     rollupOptions: {
       input: {
-        main: resolve(__dirname, "index.html"),
-        game: resolve(__dirname, "game/index.html"),
-        legacyGame: resolve(__dirname, "game.html"),
+        main: resolve(rootDir, "index.html"),
+        game: resolve(rootDir, "game/index.html"),
+        legacyGame: resolve(rootDir, "game.html"),
       },
       output: {
         manualChunks(id) {

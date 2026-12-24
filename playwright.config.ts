@@ -1,5 +1,7 @@
 import { defineConfig, devices } from "@playwright/test";
 
+const baseURL = process.env.PREFERANS_E2E_BASE_URL || "http://127.0.0.1:4173";
+
 export default defineConfig({
   testDir: "./tests/e2e",
   outputDir: "test-results",
@@ -11,16 +13,16 @@ export default defineConfig({
     ["./tests/e2e/audit/audit-reporter.ts", { outputDir: "audit-results" }]
   ],
   use: {
-    baseURL: "http://127.0.0.1:5173",
+    baseURL,
     serviceWorkers: "block",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     video: "retain-on-failure"
   },
   webServer: process.env.PLAYWRIGHT_EXTERNAL_SERVER ? undefined : {
-    command: "node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173",
-    url: "http://127.0.0.1:5173",
-    reuseExistingServer: true,
+    command: "node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 4173 --strictPort",
+    url: baseURL,
+    reuseExistingServer: false,
     timeout: 120_000
   },
   projects: [

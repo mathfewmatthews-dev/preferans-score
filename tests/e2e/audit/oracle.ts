@@ -3,9 +3,9 @@ import type { ConventionOracle, ContractRecord } from "./audit-types";
 const values: Record<number, number> = { 6: 2, 7: 4, 8: 6, 9: 8, 10: 10 };
 
 export const conventions: Record<string, ConventionOracle> = {
-  "Сочи": { name: "Сочи", gamePenaltyMultiplier: 1, whistTrickMultiplier: 1, declarerRemizWhistMode: "gentleman", whistResponsibility: "half", gameWinWriteMode: "pool", raspassScoringMode: "mountain", raspassProgression: "6", raspassZeroTricksPool: false },
-  "Питер": { name: "Питер", gamePenaltyMultiplier: 1, whistTrickMultiplier: 2, declarerRemizWhistMode: "greedy", whistResponsibility: "half", gameWinWriteMode: "pool", raspassScoringMode: "mountain", raspassProgression: "6-7-8", raspassZeroTricksPool: true },
-  "Ростов": { name: "Ростов", gamePenaltyMultiplier: 1, whistTrickMultiplier: 1, declarerRemizWhistMode: "gentleman", whistResponsibility: "half", gameWinWriteMode: "mountain-first", raspassScoringMode: "rostov-whist", raspassProgression: "6", raspassZeroTricksPool: false }
+  "Сочи": { name: "Сочи", gamePenaltyMultiplier: 1, whistTrickMultiplier: 1, declarerRemizWhistMode: "gentleman", whistResponsibility: "half", gameWinWriteMode: "pool", raspassScoringMode: "mountain", raspassProgression: "6", raspassZeroTricksPoolPoints: 1 },
+  "Питер": { name: "Питер", gamePenaltyMultiplier: 1, whistTrickMultiplier: 2, declarerRemizWhistMode: "greedy", whistResponsibility: "half", gameWinWriteMode: "pool", raspassScoringMode: "mountain", raspassProgression: "6-7-8", raspassZeroTricksPoolPoints: 1 },
+  "Ростов": { name: "Ростов", gamePenaltyMultiplier: 1, whistTrickMultiplier: 1, declarerRemizWhistMode: "gentleman", whistResponsibility: "half", gameWinWriteMode: "mountain-first", raspassScoringMode: "rostov-whist", raspassProgression: "6", raspassZeroTricksPoolPoints: 0 }
 };
 
 export function gameValue(contract: number) { return values[contract] || 0; }

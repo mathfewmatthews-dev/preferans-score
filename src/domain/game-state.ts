@@ -2,6 +2,7 @@ export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
 
 export interface GameState extends Record<string, unknown> {
+  gameTitle?: string;
   convention: string;
   poolTarget: number;
   players: string[];
@@ -11,6 +12,15 @@ export interface GameState extends Record<string, unknown> {
   history: string[];
   scoreLog: unknown;
   gameId: string | null;
+  lifecycleStatus?: "active" | "completed";
+  completedAt?: number | null;
+  seatModelVersion?: number;
+  seats?: Array<{ id: string; label: string; playerIndex: number; nameLocked: boolean }>;
+  participants?: Array<{ id: string; name: string; avatarUrl?: string | null; userId?: string | null; joinedAt: number }>;
+  seatAssignments?: Array<{ seatId: string; participantId: string | null }>;
+  creatorParticipantId?: string | null;
+  scoringRecordCount?: number;
+  conventionStatsId?: string;
 }
 
 export interface StateValidationIssue {
@@ -50,6 +60,25 @@ export function validateGameState(value: unknown): StateValidationIssue[] {
     issues.push({ path: "history", message: "Журнал должен быть массивом строк.", severity: "error" });
   }
   if (typeof state.convention !== "string" || !state.convention.trim()) issues.push({ path: "convention", message: "Не указана конвенция.", severity: "error" });
+  if (state.gameTitle !== undefined && typeof state.gameTitle !== "string") {
+    issues.push({ path: "gameTitle", message: "Название партии должно быть строкой.", severity: "error" });
+  }
+  if (state.lifecycleStatus !== undefined && state.lifecycleStatus !== "active" && state.lifecycleStatus !== "completed") {
+    issues.push({ path: "lifecycleStatus", message: "Неизвестный статус партии.", severity: "error" });
+  }
+  if (state.completedAt !== undefined && state.completedAt !== null && !finite(state.completedAt)) {
+    issues.push({ path: "completedAt", message: "Некорректное время завершения партии.", severity: "error" });
+  }
+  if (state.scoringRecordCount !== undefined && (!finite(state.scoringRecordCount) || state.scoringRecordCount < 0)) {
+    issues.push({ path: "scoringRecordCount", message: "Некорректное число записей партии.", severity: "error" });
+  }
+  if (state.seats !== undefined) {
+    if (!Array.isArray(state.seats) || state.seats.length !== count) issues.push({ path: "seats", message: "Стороны не соответствуют составу игроков.", severity: "error" });
+    else if (new Set(state.seats.map((seat) => seat.id)).size !== count) issues.push({ path: "seats", message: "Идентификаторы сторон должны быть уникальными.", severity: "error" });
+  }
+  if (state.seatAssignments !== undefined && (!Array.isArray(state.seatAssignments) || state.seatAssignments.length !== count)) {
+    issues.push({ path: "seatAssignments", message: "Назначения сторон не соответствуют составу игроков.", severity: "error" });
+  }
   return issues;
 }
 

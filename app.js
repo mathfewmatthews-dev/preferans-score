@@ -3,6 +3,10 @@ import { LocalGameRepository, createLocalEnvelope } from "./src/persistence/loca
 import { FirestoreGameRepository } from "./src/persistence/firestore-game-repository.ts";
 import { SyncCoordinator } from "./src/sync/sync-coordinator.ts";
 import { createLogger } from "./src/infrastructure/logger.ts";
+import { AuthService, isDurableAccount } from "./src/auth/auth-service.ts";
+import { UserGameRepository } from "./src/auth/user-game-repository.ts";
+import { discoverLocalGameSummaries } from "./src/auth/local-game-library.ts";
+import { SEAT_MODEL_VERSION, defaultPlayerNames, normalizeSeatState, participantSeat } from "./src/domain/seats.ts";
 
 // State and convention defaults
 const DEFAULT_CLOTH_OPACITY = 100;
@@ -10,6 +14,7 @@ const DEFAULT_TEXT_BACKDROP_OPACITY = 100;
 const DEFAULT_TEXT_BACKDROP_SHADOW = false;
 
 const state = {
+  gameTitle: "",
   convention: "Сочи",
   poolTarget: 20,
   initialPoolTarget: 20,
@@ -33,7 +38,7 @@ const state = {
   scoreCountingMode: "live",
   scoresCalculated: true,
   poolClosingMode: "each",
-  players: ["Игрок 1", "Игрок 2", "Игрок 3"],
+  players: defaultPlayerNames(3),
   pool: [0, 0, 0],
   mountain: [0, 0, 0],
   whists: [
@@ -48,6 +53,15 @@ const state = {
   customConventions: [],
   gameId: null,
   remoteUpdatedAt: null,
+  lifecycleStatus: "active",
+  completedAt: null,
+  seatModelVersion: SEAT_MODEL_VERSION,
+  seats: [],
+  participants: [],
+  seatAssignments: [],
+  creatorParticipantId: null,
+  scoringRecordCount: 0,
+  conventionStatsId: "standard:sochi",
 };
 
 const STANDARD_CONVENTIONS = {
@@ -66,7 +80,7 @@ const STANDARD_CONVENTIONS = {
     raspassProgression: "6",
     raspassExitProgression: "6",
     raspassExitCondition: "game",
-    raspassZeroTricksPool: false,
+    raspassZeroTricksPoolPoints: 1,
     raspassScoringMode: "mountain",
     gameWinWriteMode: "pool",
     raspassTalonMode: "standard",
@@ -101,7 +115,7 @@ const STANDARD_CONVENTIONS = {
     raspassProgression: "6-7-8",
     raspassExitProgression: "6-7",
     raspassExitCondition: "one-whister-no-penalty",
-    raspassZeroTricksPool: true,
+    raspassZeroTricksPoolPoints: 1,
     raspassScoringMode: "mountain",
     gameWinWriteMode: "pool",
     raspassTalonMode: "standard",
@@ -136,7 +150,7 @@ const STANDARD_CONVENTIONS = {
     raspassProgression: "6",
     raspassExitProgression: "6",
     raspassExitCondition: "game",
-    raspassZeroTricksPool: false,
+    raspassZeroTricksPoolPoints: 0,
     raspassScoringMode: "rostov-whist",
     gameWinWriteMode: "mountain-first",
     raspassTalonMode: "closed",
@@ -205,7 +219,10 @@ let autosaveRestoreStatus = "";
 let activeSharedGameId = null;
 let deferredInstallPrompt = null;
 let conventionEditSnapshot = null;
+let conventionDraft = null;
+let conventionDraftDirty = false;
 let pendingAppConfirmation = null;
+let pendingRenameGameId = null;
 let uiBackGuardUrl = "";
 let uiBackGuardInstalled = false;
 let uiBackExitInProgress = false;
@@ -223,11 +240,222 @@ let remoteAvailable = false;
 let tableImageObjectUrl = "";
 let tableImageLoaded = false;
 let activePaletteInput = null;
+let authService = null;
+let userGameRepository = null;
+let currentAuthUser = null;
+let accountGames = [];
+let accountReady = false;
+let rememberGameTimer = null;
+let seatMoveParticipantId = null;
+let seatChooserPromptedGameId = null;
+let modularSyncStartPromise = null;
+let modularSyncStartGameId = null;
+let modularSyncGeneration = 0;
+let profileSaveTimer = null;
+let accountAuthMode = "sign-in";
+let verificationPollTimer = null;
+let verificationResendUntil = 0;
+let accountSignInInProgress = false;
+let newGameSetupSnapshot = null;
+let newGameSyncSnapshot = null;
+let appViewBeforeOverlay = "home";
+let activeAppView = "home";
+const appViewHistory = [];
+let shouldUnhideCurrentGame = false;
+const LOCAL_PARTICIPANT_KEY = "preferans.participant.id.v1";
 const localGameRepository = new LocalGameRepository(localStorage, 50);
 const logger = createLogger(new URLSearchParams(window.location.search).has("debug"));
 
+function localParticipantId() {
+  let value = localStorage.getItem(LOCAL_PARTICIPANT_KEY);
+  if (!value) { value = `guest:${crypto.randomUUID()}`; localStorage.setItem(LOCAL_PARTICIPANT_KEY, value); }
+  return value;
+}
+
+function participantIdentity() {
+  const user = currentAuthUser;
+  if (isDurableAccount(user)) {
+    const fallback = user.email?.split("@")[0] || "Игрок";
+    return { id: localParticipantId(), userId: user.uid, name: (user.displayName || fallback).trim().split(/\s+/)[0], avatarUrl: user.photoURL || null };
+  }
+  return { id: localParticipantId(), userId: null, name: "", avatarUrl: null };
+}
+
+function ensureSeatModel(target = state) {
+  const normalized = normalizeSeatState(target);
+  target.seatModelVersion = SEAT_MODEL_VERSION;
+  target.seats = normalized.seats;
+  target.participants = normalized.participants;
+  target.seatAssignments = normalized.seatAssignments;
+  target.scoringRecordCount = Math.max(0, Number(target.scoringRecordCount || 0));
+  target.creatorParticipantId ??= null;
+  target.seats.forEach((seat) => {
+    if (/^Игрок\s+\d+$/i.test(String(target.players[seat.playerIndex] || ""))) target.players[seat.playerIndex] = seat.label;
+  });
+  return target;
+}
+
+function currentParticipant() {
+  ensureSeatModel();
+  return state.participants.find((item) => item.id === localParticipantId()) || null;
+}
+
+function participantForPlayer(index) {
+  ensureSeatModel();
+  const seat = state.seats.find((item) => item.playerIndex === index);
+  const assignment = seat && state.seatAssignments.find((item) => item.seatId === seat.id);
+  return assignment?.participantId ? state.participants.find((item) => item.id === assignment.participantId) || null : null;
+}
+
+function seatChooserElements() {
+  let modal = document.getElementById("seatChooserModal");
+  if (!modal) {
+    modal = document.createElement("div");
+    modal.id = "seatChooserModal";
+    modal.className = "modal seat-chooser-modal";
+    modal.setAttribute("aria-hidden", "true");
+    modal.innerHTML = `<div class="confirm-panel seat-chooser-panel" role="dialog" aria-modal="true" aria-labelledby="seatChooserTitle"><div class="seat-chooser-head"><div><small>Участие в партии</small><h2 id="seatChooserTitle">Выберите сторону</h2></div><button type="button" class="ghost-button icon-button close-button" data-seat-close aria-label="Закрыть"><span class="ui-icon" data-icon="close" aria-hidden="true"></span></button></div><p data-seat-message></p><div class="seat-chooser-list" data-seat-list></div><div class="seat-chooser-actions"><button type="button" class="text-button" data-seat-release hidden>Освободить свою сторону</button><button type="button" class="ghost-button" data-seat-spectator>Наблюдать</button></div></div>`;
+    document.body.appendChild(modal);
+    modal.querySelector("[data-seat-close]").addEventListener("click", () => setOverlayOpen(modal, false));
+    modal.querySelector("[data-seat-spectator]").addEventListener("click", () => setOverlayOpen(modal, false));
+    modal.querySelector("[data-seat-release]").addEventListener("click", releaseOwnSeat);
+    modal.addEventListener("click", (event) => { if (event.target === modal) setOverlayOpen(modal, false); });
+  }
+  return { modal, list: modal.querySelector("[data-seat-list]"), message: modal.querySelector("[data-seat-message]"), release: modal.querySelector("[data-seat-release]") };
+}
+
+function openSeatChooser(requestedParticipantId = null) {
+  if (!gameStarted() || activeAppView !== "game" || state.lifecycleStatus === "completed") return;
+  ensureSeatModel();
+  const identity = participantIdentity();
+  let participant = state.participants.find((item) => item.id === identity.id);
+  if (!participant) { participant = { ...identity, joinedAt: Date.now() }; state.participants.push(participant); }
+  else if (identity.userId) {
+    participant.userId = identity.userId;
+    participant.avatarUrl = identity.avatarUrl;
+    if (!participant.name) participant.name = identity.name;
+  }
+  const own = participantSeat(state.seatAssignments, identity.id);
+  const creator = state.creatorParticipantId === identity.id;
+  const requested = requestedParticipantId && state.participants.find((item) => item.id === requestedParticipantId);
+  const movingParticipant = creator && requested ? requested : participant;
+  seatMoveParticipantId = movingParticipant.id;
+  seatChooserPromptedGameId = state.gameId || "local";
+  const movingSeat = participantSeat(state.seatAssignments, movingParticipant.id);
+  const canChange = creator || state.scoringRecordCount === 0;
+  const ui = seatChooserElements();
+  const freeCount = state.seatAssignments.filter((item) => !item.participantId || item.participantId === movingParticipant.id).length;
+  ui.message.textContent = creator && movingParticipant.id !== identity.id
+    ? `Выберите сторону для ${movingParticipant.name || "участника"}.`
+    : freeCount ? (canChange ? "Выберите свободную сторону." : "После первой записи сторону может менять только создатель партии.") : "Свободных сторон нет. Вы можете наблюдать за партией.";
+  ui.list.innerHTML = state.seats.map((seat) => {
+    const assignment = state.seatAssignments.find((item) => item.seatId === seat.id);
+    const occupied = assignment?.participantId && assignment.participantId !== movingParticipant.id;
+    const occupant = occupied ? state.participants.find((item) => item.id === assignment.participantId) : null;
+    return `<button type="button" data-seat-id="${seat.id}" draggable="${creator && Boolean(assignment?.participantId)}" ${(!creator && occupied) || !canChange ? "disabled" : ""}><strong>${escapeHtml(seat.label)}</strong><span>${occupied ? escapeHtml(occupant?.name || "Занято") : assignment?.participantId === movingParticipant.id ? (movingParticipant.id === identity.id ? "Ваша сторона" : "Текущая сторона") : "Свободно"}</span></button>`;
+  }).join("");
+  ui.list.querySelectorAll("[data-seat-id]").forEach((button) => button.addEventListener("click", () => claimSeat(button.dataset.seatId)));
+  if (creator) bindSeatDragAndDrop(ui.list);
+  ui.release.hidden = !movingSeat || !canChange;
+  setOverlayOpen(ui.modal, true, ui.list.querySelector("button:not([disabled])") || ui.modal.querySelector("[data-seat-close]"));
+}
+
+async function claimSeat(seatId) {
+  ensureSeatModel();
+  const identity = participantIdentity();
+  const movingParticipantId = state.creatorParticipantId === identity.id && seatMoveParticipantId
+    ? seatMoveParticipantId
+    : identity.id;
+  const target = state.seatAssignments.find((item) => item.seatId === seatId);
+  const creator = state.creatorParticipantId === identity.id;
+  if (!target || (target.participantId && target.participantId !== movingParticipantId && !creator)) return;
+  const previous = participantSeat(state.seatAssignments, movingParticipantId);
+  const displaced = target.participantId && target.participantId !== movingParticipantId ? target.participantId : null;
+  state.seatAssignments.forEach((item) => { if (item.participantId === movingParticipantId) item.participantId = null; });
+  target.participantId = movingParticipantId;
+  if (displaced && previous) previous.participantId = displaced;
+  if (!state.creatorParticipantId) state.creatorParticipantId = identity.id;
+  const participant = state.participants.find((item) => item.id === movingParticipantId);
+  const seat = state.seats.find((item) => item.id === seatId);
+  if (participant && seat && !seat.nameLocked && participant.name) state.players[seat.playerIndex] = participant.name;
+  refresh();
+  saveAutosavedGame({ type: "seat-claimed", payload: { seatId } });
+  await persistCurrentGameBeforeSwitch();
+  setOverlayOpen(seatChooserElements().modal, false);
+}
+
+function bindSeatDragAndDrop(list) {
+  let sourceSeatId = null;
+  list.querySelectorAll("[data-seat-id][draggable='true']").forEach((button) => {
+    button.addEventListener("dragstart", (event) => { sourceSeatId = button.dataset.seatId; event.dataTransfer.effectAllowed = "move"; button.classList.add("is-dragging"); });
+    button.addEventListener("dragend", () => { sourceSeatId = null; button.classList.remove("is-dragging"); });
+  });
+  list.querySelectorAll("[data-seat-id]").forEach((button) => {
+    button.addEventListener("dragover", (event) => { if (sourceSeatId && sourceSeatId !== button.dataset.seatId) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } });
+    button.addEventListener("drop", async (event) => {
+      event.preventDefault();
+      if (!sourceSeatId || sourceSeatId === button.dataset.seatId) return;
+      const source = state.seatAssignments.find((item) => item.seatId === sourceSeatId);
+      const target = state.seatAssignments.find((item) => item.seatId === button.dataset.seatId);
+      if (!source || !target) return;
+      [source.participantId, target.participantId] = [target.participantId || null, source.participantId || null];
+      refresh();
+      saveAutosavedGame({ type: "seats-reordered", payload: { sourceSeatId, targetSeatId: button.dataset.seatId } });
+      await persistCurrentGameBeforeSwitch();
+      openSeatChooser();
+    });
+  });
+}
+
+function releaseOwnSeat() {
+  ensureSeatModel();
+  const assignment = participantSeat(state.seatAssignments, localParticipantId());
+  if (!assignment) return;
+  assignment.participantId = null;
+  setOverlayOpen(seatChooserElements().modal, false);
+  refresh();
+  saveAutosavedGame({ type: "seat-released", payload: { seatId: assignment.seatId } });
+}
+
 
 const el = {
+  appSidebar: document.getElementById("appSidebar"),
+  mobileSidebarButton: document.getElementById("mobileSidebarButton"),
+  sidebarBackdrop: document.getElementById("sidebarBackdrop"),
+  sidebarLogoButton: document.getElementById("sidebarLogoButton"),
+  sidebarNewGameButton: document.getElementById("sidebarNewGameButton"),
+  homeNewGameButton: document.getElementById("homeNewGameButton"),
+  sidebarRulesButton: document.getElementById("sidebarRulesButton"),
+  sidebarSettingsButton: document.getElementById("sidebarSettingsButton"),
+  sidebarGamesList: document.getElementById("sidebarGamesList"),
+  sidebarGamesEmpty: document.getElementById("sidebarGamesEmpty"),
+  sidebarProfileButton: document.getElementById("sidebarProfileButton"),
+  sidebarProfileName: document.getElementById("sidebarProfileName"),
+  sidebarProfileHint: document.getElementById("sidebarProfileHint"),
+  sidebarAvatar: document.getElementById("sidebarAvatar"),
+  profileMenu: document.getElementById("profileMenu"),
+  profileAccountButton: document.getElementById("profileAccountButton"),
+  profileSettingsButton: document.getElementById("profileSettingsButton"),
+  profileSignOutButton: document.getElementById("profileSignOutButton"),
+  homeView: document.getElementById("homeView"),
+  accountPage: document.getElementById("accountPage"),
+  settingsPage: document.getElementById("settingsPage"),
+  gameWorkspace: document.getElementById("gameWorkspace"),
+  newGameModal: document.getElementById("newGameModal"),
+  closeNewGameButton: document.getElementById("closeNewGameButton"),
+  cancelNewGameButton: document.getElementById("cancelNewGameButton"),
+  setupConventionSummary: document.getElementById("setupConventionSummary"),
+  gameConventionButton: document.getElementById("gameConventionButton"),
+  gameSeatsButton: document.getElementById("gameSeatsButton"),
+  gameUndoButton: document.getElementById("gameUndoButton"),
+  gameRedoButton: document.getElementById("gameRedoButton"),
+  gameResetButton: document.getElementById("gameResetButton"),
+  gameSaveButton: document.getElementById("gameSaveButton"),
+  gameLoadInput: document.getElementById("gameLoadInput"),
+  gameReportButton: document.getElementById("gameReportButton"),
+  gameActionsButton: document.getElementById("gameActionsButton"),
+  gameActionsMenu: document.getElementById("gameActionsMenu"),
+  gameLoadLabel: document.getElementById("gameLoadLabel"),
   appHeader: document.querySelector(".app-header"),
   mobileMenuButton: document.getElementById("mobileMenuButton"),
   headerActions: document.getElementById("headerActions"),
@@ -282,8 +510,12 @@ const el = {
   roundRows: document.getElementById("roundRows"),
   roundStepTitle: document.getElementById("roundStepTitle"),
   roundRoleColumn: document.getElementById("roundRoleColumn"),
+  roundTrickColumn: document.getElementById("roundTrickColumn"),
   misereCardsPanel: document.getElementById("misereCardsPanel"),
+  misereCardsCounter: document.getElementById("misereCardsCounter"),
   misereReviewPanel: document.getElementById("misereReviewPanel"),
+  misereReviewPlayers: document.getElementById("misereReviewPlayers"),
+  misereReviewHint: document.getElementById("misereReviewHint"),
   misereReviewCards: document.getElementById("misereReviewCards"),
   manualPanel: document.getElementById("manualPanel"),
   manualPlayer: document.getElementById("manualPlayer"),
@@ -305,8 +537,11 @@ const el = {
   conventionSettingInputs: [...document.querySelectorAll("[data-convention-setting]")],
   closedBadge: document.getElementById("closedBadge"),
   poolSheet: document.getElementById("poolSheet"),
+  tableSettingsPreviewBadge: document.getElementById("tableSettingsPreviewBadge"),
+  tableSettingsPreviewSheet: document.getElementById("tableSettingsPreviewSheet"),
   calculateScoresButton: document.getElementById("calculateScoresButton"),
   addPoolButton: document.getElementById("addPoolButton"),
+  finishGameButton: document.getElementById("finishGameButton"),
   addPoolModal: document.getElementById("addPoolModal"),
   newPoolTarget: document.getElementById("newPoolTarget"),
   addPoolHint: document.getElementById("addPoolHint"),
@@ -343,8 +578,11 @@ const el = {
   installAppButton: document.getElementById("installAppButton"),
   conventionModal: document.getElementById("conventionModal"),
   closeConventionButton: document.getElementById("closeConventionButton"),
+  cancelConventionButton: document.getElementById("cancelConventionButton"),
+  saveConventionButton: document.getElementById("saveConventionButton"),
   rulesModal: document.getElementById("rulesModal"),
   closeRulesButton: document.getElementById("closeRulesButton"),
+  currentConventionRules: document.getElementById("currentConventionRules"),
   undoButton: document.getElementById("undoButton"),
   redoButton: document.getElementById("redoButton"),
   saveButton: document.getElementById("saveButton"),
@@ -359,15 +597,59 @@ const el = {
   appConfirmMessage: document.getElementById("appConfirmMessage"),
   cancelAppConfirmButton: document.getElementById("cancelAppConfirmButton"),
   confirmAppConfirmButton: document.getElementById("confirmAppConfirmButton"),
+  renameGameModal: document.getElementById("renameGameModal"),
+  renameGameForm: document.getElementById("renameGameForm"),
+  renameGameInput: document.getElementById("renameGameInput"),
+  cancelRenameGameButton: document.getElementById("cancelRenameGameButton"),
+  accountButton: document.getElementById("accountButton"),
+  accountModal: document.getElementById("accountModal"),
+  accountTitle: document.getElementById("accountTitle"),
+  closeAccountButton: document.getElementById("closeAccountButton"),
+  accountLoading: document.getElementById("accountLoading"),
+  retryAccountButton: document.getElementById("retryAccountButton"),
+  accountGuestView: document.getElementById("accountGuestView"),
+  accountIntro: document.getElementById("accountIntro"),
+  accountVerificationView: document.getElementById("accountVerificationView"),
+  accountUserView: document.getElementById("accountUserView"),
+  googleSignInButton: document.getElementById("googleSignInButton"),
+  emailAuthForm: document.getElementById("emailAuthForm"),
+  accountEmail: document.getElementById("accountEmail"),
+  accountPassword: document.getElementById("accountPassword"),
+  accountPasswordField: document.getElementById("accountPasswordField"),
+  accountDivider: document.querySelector("#accountGuestView .account-divider"),
+  emailSignInButton: document.getElementById("emailSignInButton"),
+  emailRegisterButton: document.getElementById("emailRegisterButton"),
+  passwordResetButton: document.getElementById("passwordResetButton"),
+  accountAvatar: document.getElementById("accountAvatar"),
+  accountDisplayName: document.getElementById("accountDisplayName"),
+  accountEmailLabel: document.getElementById("accountEmailLabel"),
+  emailVerificationNotice: document.getElementById("emailVerificationNotice"),
+  verificationEmail: document.getElementById("verificationEmail"),
+  resendVerificationButton: document.getElementById("resendVerificationButton"),
+  verificationSignOutButton: document.getElementById("verificationSignOutButton"),
+  myGamesSection: document.getElementById("myGamesSection"),
+  accountOverviewTab: document.getElementById("accountOverviewTab"),
+  accountGamesTab: document.getElementById("accountGamesTab"),
+  accountOverviewSection: document.getElementById("accountOverviewSection"),
+  accountGamesSection: document.getElementById("accountGamesSection"),
+  myGamesEmpty: document.getElementById("myGamesEmpty"),
+  myGamesList: document.getElementById("myGamesList"),
+  legacyImportSection: document.getElementById("legacyImportSection"),
+  legacyGamesList: document.getElementById("legacyGamesList"),
+  importLegacyGamesButton: document.getElementById("importLegacyGamesButton"),
+  signOutButton: document.getElementById("signOutButton"),
+  deleteAccountButton: document.getElementById("deleteAccountButton"),
+  accountMessage: document.getElementById("accountMessage"),
 };
 
 // Application bootstrap and event wiring
-function initialize() {
+async function initialize() {
+  loadLocalProfileData();
   applyTheme();
   restoreTableImageFromStorage();
   registerServiceWorker();
-  setupRemoteSync();
   const urlGameId = getUrlGameId();
+  shouldUnhideCurrentGame = Boolean(urlGameId);
   activeSharedGameId = urlGameId || null;
   if (activeSharedGameId) {
     storeLastSharedGameId(activeSharedGameId);
@@ -381,16 +663,49 @@ function initialize() {
   renderConventionPanel();
   renderSetupPlayers();
   bindEvents();
+  installEmbeddedPages();
   hydrateSelectors();
   renderRoundRows();
+  decorateInitialMisereCards();
+  renderRulesCardExamples();
   refresh();
+  showAppView(gameStarted() ? "game" : "home");
+  renderSidebarGames();
   installUiBackGuard();
+  await setupRemoteSync();
   if (urlGameId && autosaveRestoreStatus === "restored") subscribeRemoteGame(urlGameId);
   else if (urlGameId) loadRemoteGame(urlGameId);
   if (autosaveRestoreStatus === "failed") showMessage("Не удалось восстановить автосохранение.");
 }
 
 function bindEvents() {
+  el.sidebarLogoButton?.addEventListener("click", () => {
+    if (window.matchMedia("(max-width: 900px)").matches && document.body.classList.contains("sidebar-mobile-open")) {
+      setMobileSidebarOpen(false);
+      return;
+    }
+    toggleSidebarCollapsed();
+  });
+  el.mobileSidebarButton?.addEventListener("click", () => setMobileSidebarOpen(!document.body.classList.contains("sidebar-mobile-open")));
+  el.sidebarBackdrop?.addEventListener("click", () => setMobileSidebarOpen(false));
+  el.sidebarNewGameButton?.addEventListener("click", openNewGameSetup);
+  el.homeNewGameButton?.addEventListener("click", openNewGameSetup);
+  el.cancelNewGameButton?.addEventListener("click", cancelNewGameSetup);
+  el.closeNewGameButton?.addEventListener("click", cancelNewGameSetup);
+  el.newGameModal?.addEventListener("click", (event) => { if (event.target === el.newGameModal) cancelNewGameSetup(); });
+  el.sidebarRulesButton?.addEventListener("click", () => { setMobileSidebarOpen(false); openRulesModal(); });
+  el.sidebarSettingsButton?.addEventListener("click", openColorSettings);
+  el.sidebarGamesList?.addEventListener("click", handleSidebarGameAction);
+  el.gameActionsButton?.addEventListener("click", toggleGameActionsMenu);
+  el.gameActionsMenu?.addEventListener("click", handleGameActionsMenuClick, true);
+  el.sidebarProfileButton?.addEventListener("click", toggleProfileMenu);
+  el.profileAccountButton?.addEventListener("click", (event) => { event.stopPropagation(); openAccountModal(); });
+  el.profileSettingsButton?.addEventListener("click", (event) => { event.stopPropagation(); openColorSettings(); });
+  el.profileSignOutButton?.addEventListener("click", (event) => { event.stopPropagation(); void signOutAccount(); });
+  el.accountOverviewTab?.addEventListener("click", () => showAccountSection("overview"));
+  el.accountGamesTab?.addEventListener("click", () => showAccountSection("games"));
+  document.addEventListener("click", closeProfileMenuOnOutsideClick);
+  document.addEventListener("click", closeGameMenusOnOutsideClick);
   el.mobileMenuButton?.addEventListener("click", toggleMobileMenu);
   el.headerActions?.addEventListener("click", (event) => {
     const action = event.target.closest("button, label");
@@ -438,6 +753,7 @@ function bindEvents() {
   el.startButton.addEventListener("click", startGame);
   el.calculateScoresButton.addEventListener("click", requestScoreCalculation);
   el.addPoolButton.addEventListener("click", openAddPoolModal);
+  el.finishGameButton?.addEventListener("click", finishCurrentGame);
   el.cancelAddPoolButton.addEventListener("click", closeAddPoolModal);
   el.confirmAddPoolButton.addEventListener("click", addPoolTarget);
   el.addPoolModal.addEventListener("click", (event) => {
@@ -453,6 +769,11 @@ function bindEvents() {
   el.appConfirmModal.addEventListener("click", (event) => {
     if (event.target === el.appConfirmModal) settleAppConfirmation(false);
   });
+  el.cancelRenameGameButton?.addEventListener("click", closeRenameGameDialog);
+  el.renameGameModal?.addEventListener("click", (event) => {
+    if (event.target === el.renameGameModal) closeRenameGameDialog();
+  });
+  el.renameGameForm?.addEventListener("submit", commitRenameGame);
   el.gameType.addEventListener("change", renderRoundRows);
   el.manualArea.addEventListener("change", updateManualTargetState);
   el.openRecordButton.addEventListener("click", openRecordWizard);
@@ -485,10 +806,13 @@ function bindEvents() {
   el.rulesButton.addEventListener("click", openRulesModal);
   el.conventionButton.addEventListener("click", openConventionModal);
   el.closeConventionButton.addEventListener("click", closeConventionModal);
+  el.cancelConventionButton?.addEventListener("click", cancelConventionChanges);
+  el.saveConventionButton?.addEventListener("click", saveConventionChanges);
   el.conventionModal.addEventListener("click", (event) => {
     if (event.target === el.conventionModal) closeConventionModal();
   });
   el.closeRulesButton.addEventListener("click", closeRulesModal);
+  el.rulesModal.querySelector(".rules-nav")?.addEventListener("click", navigateRulesSection);
   el.rulesModal.addEventListener("click", (event) => {
     if (event.target === el.rulesModal) closeRulesModal();
   });
@@ -503,14 +827,402 @@ function bindEvents() {
   el.saveButton.addEventListener("click", saveGame);
   el.loadInput.addEventListener("change", loadGame);
   el.reportButton.addEventListener("click", copyReport);
+  el.gameConventionButton?.addEventListener("click", openConventionModal);
+  el.gameSeatsButton?.addEventListener("click", () => { closeGameActionsMenu(); openSeatChooser(); });
+  el.gameUndoButton?.addEventListener("click", undoRecord);
+  el.gameRedoButton?.addEventListener("click", redoRecord);
+  el.gameResetButton?.addEventListener("click", resetScores);
+  el.gameSaveButton?.addEventListener("click", saveGame);
+  el.gameLoadInput?.addEventListener("change", async (event) => {
+    await loadGame(event);
+    closeGameActionsMenu();
+  });
+  el.gameReportButton?.addEventListener("click", copyReport);
+  el.accountButton?.addEventListener("click", openAccountModal);
+  el.closeAccountButton?.addEventListener("click", closeAccountModal);
+  el.retryAccountButton?.addEventListener("click", retryAccountConnection);
+  el.accountModal?.addEventListener("click", (event) => {
+    if (event.target === el.accountModal) closeAccountModal();
+  });
+  el.googleSignInButton?.addEventListener("click", signInWithGoogleAccount);
+  el.emailAuthForm?.addEventListener("submit", submitEmailAuth);
+  el.emailRegisterButton?.addEventListener("click", toggleEmailAuthMode);
+  el.passwordResetButton?.addEventListener("click", () => setAccountAuthMode("reset-password"));
+  el.resendVerificationButton?.addEventListener("click", resendAccountVerification);
+  el.verificationSignOutButton?.addEventListener("click", signOutAccount);
+  el.myGamesList?.addEventListener("click", handleAccountGameAction);
+  el.importLegacyGamesButton?.addEventListener("click", importSelectedLegacyGames);
+  el.signOutButton?.addEventListener("click", signOutAccount);
+  el.deleteAccountButton?.addEventListener("click", deleteAccount);
+  window.addEventListener("focus", () => { if (isPendingEmailAccount(currentAuthUser)) void refreshAccountVerification({ silent: true }); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && isPendingEmailAccount(currentAuthUser)) void refreshAccountVerification({ silent: true });
+  });
+}
+
+function installEmbeddedPages() {
+  const accountPanel = el.accountModal?.querySelector(".account-panel");
+  const settingsPanel = el.colorSettingsDrawer?.querySelector(".settings-drawer-panel");
+  if (accountPanel && el.accountPage && accountPanel.parentElement !== el.accountPage) {
+    accountPanel.removeAttribute("aria-modal");
+    accountPanel.setAttribute("role", "region");
+    el.accountPage.appendChild(accountPanel);
+  }
+  if (settingsPanel && el.settingsPage && settingsPanel.parentElement !== el.settingsPage) {
+    settingsPanel.removeAttribute("aria-modal");
+    settingsPanel.setAttribute("role", "region");
+    el.settingsPage.appendChild(settingsPanel);
+  }
+  const collapsed = localStorage.getItem("preferans.ui.sidebar-collapsed.v1") === "1";
+  document.body.classList.toggle("sidebar-collapsed", collapsed && window.matchMedia("(min-width: 901px)").matches);
+  el.sidebarLogoButton?.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  el.sidebarLogoButton?.setAttribute("aria-label", collapsed ? "Развернуть меню" : "Свернуть меню");
+}
+
+function showAppView(view) {
+  const requested = view === "game" && !gameStarted() ? "home" : view;
+  const changed = activeAppView !== requested;
+  activeAppView = requested;
+  if (el.homeView) el.homeView.hidden = requested !== "home";
+  if (el.accountPage) el.accountPage.hidden = requested !== "account";
+  if (el.settingsPage) el.settingsPage.hidden = requested !== "settings";
+  if (el.gameWorkspace) el.gameWorkspace.hidden = requested !== "game";
+  if (changed) {
+    setMobileSidebarOpen(false);
+    closeProfileMenu();
+    closeGameActionsMenu({ restoreFocus: false });
+  }
+}
+
+function navigateAppView(view) {
+  const requested = view === "game" && !gameStarted() ? "home" : view;
+  if (requested === activeAppView) {
+    setMobileSidebarOpen(false);
+    closeProfileMenu();
+    closeGameActionsMenu({ restoreFocus: false });
+    showAppView(requested);
+    return;
+  }
+  appViewHistory.push(activeAppView);
+  showAppView(requested);
+}
+
+function returnFromAppPage() {
+  const previous = appViewHistory.pop();
+  showAppView(previous || (gameStarted() ? "game" : "home"));
+}
+
+function toggleSidebarCollapsed() {
+  if (window.matchMedia("(max-width: 900px)").matches) {
+    setMobileSidebarOpen(false);
+    return;
+  }
+  const collapsed = !document.body.classList.contains("sidebar-collapsed");
+  document.body.classList.toggle("sidebar-collapsed", collapsed);
+  localStorage.setItem("preferans.ui.sidebar-collapsed.v1", collapsed ? "1" : "0");
+  el.sidebarLogoButton?.setAttribute("aria-expanded", collapsed ? "false" : "true");
+  el.sidebarLogoButton?.setAttribute("aria-label", collapsed ? "Развернуть меню" : "Свернуть меню");
+}
+
+function setMobileSidebarOpen(open) {
+  document.body.classList.toggle("sidebar-mobile-open", Boolean(open));
+  if (el.sidebarBackdrop) el.sidebarBackdrop.hidden = !open;
+  el.mobileSidebarButton?.setAttribute("aria-expanded", open ? "true" : "false");
+  el.mobileSidebarButton?.setAttribute("aria-label", open ? "Закрыть меню" : "Открыть меню");
+}
+
+function toggleProfileMenu(event) {
+  event?.stopPropagation();
+  if (!isDurableAccount(currentAuthUser)) {
+    openAccountModal();
+    return;
+  }
+  const open = Boolean(el.profileMenu?.hidden);
+  if (el.profileMenu && open) {
+    el.profileMenu.__home = el.profileMenu.parentElement;
+    document.body.appendChild(el.profileMenu);
+    positionOverlayMenu(el.profileMenu, el.sidebarProfileButton, { align: "start" });
+  }
+  if (el.profileMenu) el.profileMenu.hidden = !open;
+  el.sidebarProfileButton?.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+function closeProfileMenu() {
+  if (el.profileMenu) el.profileMenu.hidden = true;
+  if (el.profileMenu?.__home?.isConnected) el.profileMenu.__home.appendChild(el.profileMenu);
+  el.sidebarProfileButton?.setAttribute("aria-expanded", "false");
+}
+
+function positionOverlayMenu(menu, anchor, { align = "end" } = {}) {
+  if (!menu || !anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  menu.style.position = "fixed";
+  menu.style.zIndex = "10020";
+  menu.style.minWidth = `${Math.max(220, rect.width)}px`;
+  menu.style.left = align === "start" ? `${Math.max(12, rect.left)}px` : "auto";
+  menu.style.right = align === "end" ? `${Math.max(12, window.innerWidth - rect.right)}px` : "auto";
+  menu.style.bottom = `${Math.max(12, window.innerHeight - rect.top + 8)}px`;
+}
+
+function closeProfileMenuOnOutsideClick(event) {
+  if (!event.target.closest(".sidebar-profile-wrap")) closeProfileMenu();
+}
+
+function toggleGameActionsMenu(event) {
+  event?.stopPropagation();
+  if (!el.gameActionsMenu) return;
+  const open = el.gameActionsMenu.hidden;
+  closeSidebarGameMenus();
+  el.gameActionsMenu.hidden = !open;
+  el.gameActionsButton?.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) requestAnimationFrame(() => el.gameActionsMenu.querySelector(":scope > button:not([disabled]), :scope > label:not(.is-disabled)")?.focus());
+}
+
+function closeGameActionsMenu({ restoreFocus = false } = {}) {
+  if (!el.gameActionsMenu || el.gameActionsMenu.hidden) return false;
+  el.gameActionsMenu.hidden = true;
+  el.gameActionsButton?.setAttribute("aria-expanded", "false");
+  if (restoreFocus && el.gameActionsButton?.isConnected) el.gameActionsButton.focus({ preventScroll: true });
+  return true;
+}
+
+function handleGameActionsMenuClick(event) {
+  const action = event.target.closest("button, label");
+  if (!action || action.classList.contains("is-disabled") || action.disabled) return;
+  closeGameActionsMenu({ restoreFocus: true });
+}
+
+function closeSidebarGameMenus() {
+  const overlay = document.getElementById("sidebarGameOverlayMenu");
+  const triggerId = overlay?.dataset.triggerId;
+  overlay?.remove();
+  el.sidebarGamesList?.querySelectorAll("[data-game-menu]").forEach((menu) => { menu.hidden = true; });
+  el.sidebarGamesList?.querySelectorAll("[data-toggle-game-menu]").forEach((button) => button.setAttribute("aria-expanded", "false"));
+  if (triggerId) document.getElementById(triggerId)?.setAttribute("aria-expanded", "false");
+}
+
+function closeGameMenusOnOutsideClick(event) {
+  if (!event.target.closest(".table-actions")) closeGameActionsMenu();
+  if (!event.target.closest(".sidebar-game-item")) closeSidebarGameMenus();
+}
+
+function renderSidebarGames() {
+  if (!el.sidebarGamesList || !el.sidebarGamesEmpty) return;
+  const registered = isDurableAccount(currentAuthUser);
+  const current = currentAccountGameSummary();
+  const games = registered
+    ? accountGames
+    : current ? [{ ...current, lastOpenedAt: Date.now(), hiddenAt: 0 }] : [];
+  el.sidebarGamesEmpty.textContent = "У вас нет ни одной игры.";
+  el.sidebarGamesEmpty.hidden = games.length > 0;
+  el.sidebarGamesList.innerHTML = games.map((game) => {
+    const active = game.gameId === state.gameId && gameStarted();
+    const completed = game.lifecycleStatus === "completed";
+    const title = gameTitleFromSummary(game);
+    return `<li class="sidebar-game-item${active ? " is-active" : ""}" data-sidebar-game-item="${escapeHtml(game.gameId)}">
+      <button class="sidebar-game-open" type="button" data-open-sidebar-game="${escapeHtml(game.gameId)}" title="${escapeHtml(title)}">
+        <span class="sidebar-game-monogram" aria-hidden="true">${format(game.poolTarget)}</span><span class="sidebar-game-copy"><strong class="sidebar-game-title">${escapeHtml(title)}</strong><small>${escapeHtml(game.convention)} · Пуля до ${format(game.poolTarget)}</small>
+        <span class="sidebar-game-status${completed ? " is-completed" : ""}">${game.players?.length || 0} игрока · ${completed ? "Завершена" : "В процессе"}</span></span>
+      </button>
+      <button class="sidebar-game-menu-button" type="button" data-toggle-game-menu="${escapeHtml(game.gameId)}" aria-label="Действия партии" aria-expanded="false"><span class="ui-icon" data-icon="menu" aria-hidden="true"></span></button>
+      <div class="sidebar-game-menu" data-game-menu="${escapeHtml(game.gameId)}" hidden>
+        <button type="button" data-rename-game="${escapeHtml(game.gameId)}"><span class="ui-icon" data-icon="edit" aria-hidden="true"></span><span>Переименовать</span></button>
+        ${registered && !completed ? `<button type="button" data-edit-game-convention="${escapeHtml(game.gameId)}"><span class="ui-icon" data-icon="convention" aria-hidden="true"></span><span>Изменить конвенцию</span></button>` : ""}
+        ${registered ? `<button type="button" data-hide-game="${escapeHtml(game.gameId)}"><span class="ui-icon" data-icon="hide" aria-hidden="true"></span><span>Скрыть</span></button>` : ""}
+      </div>
+    </li>`;
+  }).join("");
+}
+
+async function handleSidebarGameAction(event) {
+  const toggle = event.target.closest("[data-toggle-game-menu]");
+  if (toggle) {
+    event.stopPropagation();
+    const previousOverlay = document.getElementById("sidebarGameOverlayMenu");
+    if (previousOverlay) {
+      const same = previousOverlay.dataset.gameId === toggle.dataset.toggleGameMenu;
+      closeSidebarGameMenus();
+      if (same) return;
+    }
+    const menu = el.sidebarGamesList.querySelector(`[data-game-menu="${CSS.escape(toggle.dataset.toggleGameMenu)}"]`);
+    if (menu) {
+      const overlay = menu.cloneNode(true);
+      overlay.id = "sidebarGameOverlayMenu";
+      overlay.hidden = false;
+      overlay.dataset.gameId = toggle.dataset.toggleGameMenu;
+      if (!toggle.id) toggle.id = `gameMenuTrigger-${toggle.dataset.toggleGameMenu}`;
+      overlay.dataset.triggerId = toggle.id;
+      overlay.addEventListener("click", handleSidebarGameAction);
+      document.body.appendChild(overlay);
+      const rect = toggle.getBoundingClientRect();
+      overlay.style.position = "fixed";
+      overlay.style.zIndex = "10020";
+      overlay.style.left = `${Math.min(window.innerWidth - 236, Math.max(12, rect.right - 220))}px`;
+      overlay.style.top = `${Math.min(window.innerHeight - 180, rect.bottom + 6)}px`;
+      overlay.style.right = "auto";
+    }
+    toggle.setAttribute("aria-expanded", menu ? "true" : "false");
+    return;
+  }
+  const hide = event.target.closest("[data-hide-game]");
+  if (hide) {
+    await hideAccountGame(hide.dataset.hideGame);
+    return;
+  }
+  const rename = event.target.closest("[data-rename-game]");
+  if (rename) {
+    closeSidebarGameMenus();
+    await renameSharedGame(rename.dataset.renameGame);
+    return;
+  }
+  const edit = event.target.closest("[data-edit-game-convention]");
+  const open = event.target.closest("[data-open-sidebar-game]");
+  const gameId = normalizeGameId(edit?.dataset.editGameConvention || open?.dataset.openSidebarGame);
+  if (!gameId) return;
+  await switchToGame(gameId);
+  if (edit && gameStarted() && state.lifecycleStatus !== "completed") openConventionModal();
+}
+
+function removeAccountGameOptimistically(gameId) {
+  accountGames = accountGames.filter((game) => game.gameId !== gameId);
+  renderSidebarGames();
+  renderAccountGames();
+}
+
+function gameTitleFromSummary(game) {
+  return String(game?.gameTitle || "").trim() || game?.players?.join(" · ") || game?.convention || "Партия";
+}
+
+async function renameSharedGame(value) {
+  const gameId = normalizeGameId(value);
+  if (!gameId) return;
+  const summary = accountGames.find((game) => game.gameId === gameId);
+  pendingRenameGameId = gameId;
+  el.renameGameInput.value = gameTitleFromSummary(summary || (state.gameId === gameId ? state : null));
+  setOverlayOpen(el.renameGameModal, true, el.renameGameInput);
+}
+
+function closeRenameGameDialog() {
+  pendingRenameGameId = null;
+  setOverlayOpen(el.renameGameModal, false);
+}
+
+async function commitRenameGame(event) {
+  event.preventDefault();
+  const gameId = normalizeGameId(pendingRenameGameId);
+  const title = String(el.renameGameInput?.value || "").trim();
+  if (!gameId || !title) return;
+  closeRenameGameDialog();
+  if (state.gameId !== gameId || !gameStarted()) await switchToGame(gameId);
+  if (state.gameId !== gameId) return;
+  if (title === gameTitleFromSummary(state)) return;
+  state.gameTitle = title;
+  state.remoteUpdatedAt = Date.now();
+  upsertAccountGameOptimistically(currentAccountGameSummary());
+  refresh();
+  saveAutosavedGame({ type: "game-renamed", payload: { gameTitle: title } });
+  await persistCurrentGameBeforeSwitch();
+  await rememberCurrentGameNow({ unhide: true });
+}
+
+async function persistCurrentGameBeforeSwitch() {
+  if (!gameStarted() || !state.gameId) return true;
+  window.clearTimeout(remoteSaveTimer);
+  remoteSaveTimer = null;
+  try {
+    await saveRemoteGame();
+    await syncCoordinator?.flush();
+    await localPersistenceQueue;
+    const summary = currentAccountGameSummary();
+    if (summary && userGameRepository && isDurableAccount(currentAuthUser)) {
+      await userGameRepository.rememberGame(currentAuthUser, summary);
+    }
+    return true;
+  } catch (error) {
+    logger.warn("Game switch flush failed", { reason: error?.message, code: error?.code });
+    showMessage(`${remoteSaveErrorMessage(error)} Переключение отменено.`);
+    return false;
+  }
+}
+
+async function switchToGame(gameId) {
+  gameId = normalizeGameId(gameId);
+  if (!gameId) return false;
+  if (state.gameId === gameId && gameStarted()) {
+    showAppView("game");
+    return true;
+  }
+  if (!await persistCurrentGameBeforeSwitch()) return false;
+  const previousState = cloneState();
+  const previousGameId = normalizeGameId(state.gameId || activeSharedGameId);
+  detachRemoteGame();
+  const restored = restoreAutosavedGame(gameId);
+  let loaded = restored === "restored";
+  if (restored === "restored") {
+    activeSharedGameId = gameId;
+    state.gameId = gameId;
+  } else {
+    loaded = await loadRemoteGame(gameId);
+  }
+  if (!loaded || !gameStarted() || state.gameId !== gameId) {
+    Object.assign(state, normalizeState(previousState));
+    activeSharedGameId = previousGameId;
+    if (previousGameId) {
+      state.gameId = previousGameId;
+      setGameUrl(previousGameId);
+      subscribeRemoteGame(previousGameId);
+      restoreState(state);
+      showAppView("game");
+    } else {
+      clearGameUrl();
+      showAppView("home");
+    }
+    renderSidebarGames();
+    notify({
+      type: "error",
+      id: `game-open:${gameId}`,
+      message: "Не удалось открыть партию. Она могла быть удалена, скрыта владельцем или временно недоступна.",
+    });
+    return false;
+  }
+  activeSharedGameId = gameId;
+  shouldUnhideCurrentGame = true;
+  storeLastSharedGameId(gameId);
+  setGameUrl(gameId);
+  subscribeRemoteGame(gameId);
+  showAppView("game");
+  if (userGameRepository && isDurableAccount(currentAuthUser)) await userGameRepository.unhideGame(currentAuthUser, gameId).catch(() => {});
+  await refreshAccountGames();
+  return true;
+}
+
+async function hideAccountGame(value) {
+  const gameId = normalizeGameId(value);
+  if (!gameId || !userGameRepository || !isDurableAccount(currentAuthUser)) return;
+  const confirmed = await requestAppConfirmation({ title: "Скрыть партию?", message: "Партия исчезнет из «Моих игр», но останется доступна по общей ссылке.", confirmLabel: "Скрыть" });
+  if (!confirmed) return;
+  window.clearTimeout(rememberGameTimer);
+  rememberGameTimer = null;
+  shouldUnhideCurrentGame = false;
+  if (state.gameId === gameId && gameStarted() && !await persistCurrentGameBeforeSwitch()) return;
+  await userGameRepository.hideGame(currentAuthUser, gameId);
+  removeAccountGameOptimistically(gameId);
+  if (state.gameId === gameId) {
+    detachRemoteGame();
+    document.body.classList.remove("game-started", "game-completed");
+    activeSharedGameId = null;
+    clearGameUrl();
+    showAppView("home");
+  }
 }
 
 function renderSetupPlayers() {
   const count = Number(el.playerCount.value);
+  const defaults = defaultPlayerNames(count);
   el.playersSetup.innerHTML = "";
   for (let i = 0; i < count; i += 1) {
     const label = document.createElement("label");
-    label.innerHTML = `<span>Игрок ${i + 1}</span><input data-player-name="${i}" value="${state.players[i] || `Игрок ${i + 1}`}">`;
+    label.innerHTML = `<span>${escapeHtml(defaults[i])}</span><input data-player-name="${i}" value="${escapeHtml(state.players[i] || defaults[i])}">`;
     el.playersSetup.appendChild(label);
   }
   el.playersSetup.querySelectorAll("[data-player-name]").forEach((input) => {
@@ -522,7 +1234,7 @@ function renderSetupPlayers() {
 function updatePreviewPlayerNames() {
   if (gameStarted()) return;
   state.players = [...document.querySelectorAll("[data-player-name]")]
-    .map((input, index) => input.value.trim() || `Игрок ${index + 1}`);
+    .map((input, index) => input.value.trim() || defaultPlayerNames(Number(el.playerCount.value))[index]);
   hydrateSelectors();
   renderRoundRows();
   refresh();
@@ -539,9 +1251,15 @@ function updateSetupPlayerCount() {
 }
 
 function resizePreviewPlayers(count) {
+  const defaults = defaultPlayerNames(count);
+  const previousDefaults = defaultPlayerNames(state.players.length);
   const names = [...document.querySelectorAll("[data-player-name]")]
-    .map((input, index) => input.value.trim() || state.players[index] || `Игрок ${index + 1}`);
-  state.players = Array.from({ length: count }, (_, index) => names[index] || state.players[index] || `Игрок ${index + 1}`);
+    .map((input, index) => input.value.trim() || state.players[index] || defaults[index]);
+  state.players = Array.from({ length: count }, (_, index) => {
+    const previous = names[index] || state.players[index];
+    const wasDefault = !previous || previous === previousDefaults[index] || /^Игрок\s+\d+$/u.test(previous);
+    return wasDefault ? defaults[index] : previous;
+  });
   state.pool = state.players.map((_, index) => Number(state.pool[index] || 0));
   state.mountain = state.players.map((_, index) => Number(state.mountain[index] || 0));
   state.whists = state.players.map((_, i) => state.players.map((__, j) => Number((state.whists[i] || [])[j] || 0)));
@@ -568,6 +1286,7 @@ function saveAutosavedGame(command = null) {
   if (!gameStarted()) return;
   if (!applyingRemoteState) state.remoteUpdatedAt = Date.now();
   if (command) pendingRemoteCommand = command;
+  let legacyWriteOk = true;
   try {
     const serialized = JSON.stringify({ started: true, state });
     if (activeSharedGameId) {
@@ -578,13 +1297,40 @@ function saveAutosavedGame(command = null) {
       localStorage.setItem(PRIMARY_AUTOSAVE_BACKUP_KEY, serialized);
     }
   } catch (error) {
-    // Local storage can be unavailable in some privacy modes; manual save still works.
+    // The legacy autosave is the primary source for restore on reload, so a failure here
+    // (full or unavailable storage) must not stay silent — surface it after the versioned save.
+    legacyWriteOk = false;
+    lastLocalSaveError = error;
   }
-  queueVersionedLocalSave();
+  queueVersionedLocalSave(legacyWriteOk);
+  queueRememberCurrentGame();
   if (!applyingRemoteState) queueRemoteSave();
 }
 
-function queueVersionedLocalSave() {
+let localSaveHealthy = true;
+let lastLocalSaveError = null;
+
+function reportLocalSaveFailure(error) {
+  lastLocalSaveError = error || lastLocalSaveError;
+  logger.warn("Local save failed", { reason: lastLocalSaveError?.message });
+  if (!localSaveHealthy) return;
+  localSaveHealthy = false;
+  notify({
+    type: "error",
+    message: "Не удалось сохранить партию на этом устройстве: хранилище переполнено или недоступно. Сохраните игру в файл (меню партии → «Сохранить игру»), чтобы не потерять записи.",
+    duration: 0,
+    id: "local-save-failed",
+  });
+}
+
+function markLocalSaveHealthy() {
+  if (localSaveHealthy) return;
+  localSaveHealthy = true;
+  lastLocalSaveError = null;
+  notify({ type: "success", message: "Сохранение на устройстве восстановлено.", duration: 6000, id: "local-save-failed" });
+}
+
+function queueVersionedLocalSave(legacyWriteOk = true) {
   const key = currentAutosaveKey();
   const snapshotState = cloneState();
   const revision = syncCoordinator?.currentSnapshot()?.revision || restoredSyncMetadata?.revision || 0;
@@ -597,11 +1343,16 @@ function queueVersionedLocalSave() {
       state: snapshotState,
       stateHash: await hashValue(snapshotState),
       updatedAt: Date.now(),
+      lifecycleStatus: snapshotState.lifecycleStatus === "completed" ? "completed" : "active",
+      completedAt: snapshotState.lifecycleStatus === "completed" ? Number(snapshotState.completedAt || 0) || null : null,
     };
     const envelope = await createLocalEnvelope(snapshot, pendingEvents);
     localGameRepository.save(key, envelope);
     if (!activeSharedGameId) localStorage.setItem(PRIMARY_AUTOSAVE_BACKUP_KEY, JSON.stringify(envelope));
-  }).catch((error) => logger.warn("Versioned local save failed", { reason: error?.message }));
+  }).then(
+    () => { if (legacyWriteOk) markLocalSaveHealthy(); else reportLocalSaveFailure(lastLocalSaveError); },
+    (error) => reportLocalSaveFailure(error),
+  );
 }
 
 function clearAutosavedGame() {
@@ -672,6 +1423,7 @@ function restoreAutosavedGame(expectedGameId = null) {
     Object.assign(state, normalizeState(parsed.state));
     ensureScoreLog();
     document.body.classList.add("game-started");
+    document.body.classList.toggle("game-completed", state.lifecycleStatus === "completed");
     return "restored";
   } catch (error) {
     clearAutosavedGame();
@@ -714,7 +1466,7 @@ function renderConventionOptions() {
     .join("");
   const value = allConventions().some((item) => item.name === selected) ? selected : "Сочи";
   if (el.convention) {
-    el.convention.innerHTML = options;
+    el.convention.innerHTML = `${options}<option value="__custom__">Своя конвенция…</option>`;
     el.convention.value = value;
   }
   if (el.conventionModalSelect) {
@@ -723,6 +1475,7 @@ function renderConventionOptions() {
     el.conventionModalSelect.disabled = false;
   }
   state.convention = value;
+  updateSetupConventionSummary();
 }
 
 function prepareMainLanding() {
@@ -795,7 +1548,7 @@ function storeLastSharedGameId(gameId) {
 }
 
 function renderConventionPanel() {
-  const convention = currentConvention();
+  const convention = conventionDraft || currentConvention();
   const isCustom = !standardConventionNames().includes(convention.name);
   const title = document.getElementById("conventionSettingsTitle");
   if (title) title.textContent = "Настройки конвенции";
@@ -826,41 +1579,56 @@ function renderConventionPanel() {
 }
 
 function selectConvention() {
+  if (el.convention.value === "__custom__") {
+    el.convention.value = state.convention;
+    openConventionModal({ createCustom: true });
+    return;
+  }
   state.convention = el.convention.value;
   renderConventionOptions();
   renderConventionPanel();
   refresh();
+  updateSetupConventionSummary();
 }
 
 function selectConventionFromModal() {
-  state.convention = el.conventionModalSelect.value;
-  renderConventionOptions();
+  const selected = allConventions().find((item) => item.name === el.conventionModalSelect.value) || STANDARD_CONVENTIONS["Сочи"];
+  conventionDraft = cloneConvention(selected);
+  conventionDraftDirty = conventionEditSnapshot !== JSON.stringify(conventionDraft);
   renderConventionPanel();
-  refresh();
+}
+
+function updateSetupConventionSummary() {
+  if (!el.setupConventionSummary) return;
+  const convention = currentConvention();
+  const remiz = convention.declarerRemizWhistMode === "greedy" ? "жлобский ремиз" : "джентльменский ремиз";
+  const raspass = convention.raspassScoringMode === "rostov-whist" ? "распасы — висты минимуму" : `распасы ${progressionNotation(convention.raspassProgression)} в гору`;
+  const win = convention.gameWinWriteMode === "mountain-first" ? "игра сначала списывает гору" : "игра пишется в пулю";
+  const zeroTricks = convention.raspassZeroTricksPoolPoints > 0
+    ? `за 0 взяток +${format(convention.raspassZeroTricksPoolPoints)} в пулю`
+    : "за 0 взяток записи нет";
+  el.setupConventionSummary.textContent = `${win}; ${remiz}; ${raspass}; ${zeroTricks}; единица пули — ${format(convention.poolUnit)}.`;
 }
 
 function updateCustomConventionName() {
-  const convention = currentConvention();
-  if (standardConventionNames().includes(convention.name)) return;
+  if (!conventionDraft) return;
   const name = el.conventionName.value.trim();
-  const custom = state.customConventions.find((item) => item.name === state.convention);
-  if (!custom || !name) return;
-  custom.name = uniqueConventionName(name, custom);
-  state.convention = custom.name;
-  renderConventionOptions();
-  el.conventionName.value = custom.name;
+  if (!name) return;
+  conventionDraft.name = name;
+  conventionDraftDirty = true;
 }
 
 function updateConventionSetting(event) {
-  const convention = ensureCustomConvention();
+  if (!conventionDraft) conventionDraft = cloneConvention(currentConvention());
+  if (standardConventionNames().includes(conventionDraft.name)) conventionDraft.name = "Своя конвенция";
+  const convention = conventionDraft;
   const key = event.target.dataset.conventionSetting;
   convention[key] = settingValue(event.target, convention[key]);
   if (key === "declarerRemizWhistMode") {
     convention.greedyWhist = convention.declarerRemizWhistMode === "greedy" ? "yes" : "no";
   }
-  renderConventionOptions();
+  conventionDraftDirty = true;
   renderConventionPanel();
-  refresh();
 }
 
 function updateConventionDependencyStates(locked) {
@@ -884,6 +1652,9 @@ function settingValue(input, fallback) {
     return input.checked;
   }
   if (input.tagName === "SELECT" || input.tagName === "TEXTAREA") return input.value;
+  if (input.dataset.conventionSetting === "raspassZeroTricksPoolPoints") {
+    return clampNumber(Math.trunc(Number(input.value)), 0, 100, fallback);
+  }
   return clampNumber(input.value, Number(input.min || 0), Number(input.max || 1000), fallback);
 }
 
@@ -941,7 +1712,7 @@ function normalizeConventionConfig(source) {
     ),
     raspassExitProgression: normalizeExitProgression(source, fallback),
     raspassExitCondition: source.raspassExitCondition || fallback.raspassExitCondition,
-    raspassZeroTricksPool: normalizeRaspassZeroTricksPool(source.raspassZeroTricksPool, fallback.raspassZeroTricksPool),
+    raspassZeroTricksPoolPoints: normalizeRaspassZeroTricksPoolPoints(source, fallback),
     raspassScoringMode: normalizeRaspassScoringMode(source.raspassScoringMode, fallback.raspassScoringMode),
     gameWinWriteMode: normalizeGameWinWriteMode(source.gameWinWriteMode, fallback.gameWinWriteMode),
     raspassTalonMode: normalizeRaspassTalonMode(source.raspassTalonMode, fallback.raspassTalonMode),
@@ -997,11 +1768,19 @@ function normalizeExitProgression(source, fallback) {
   return normalizeProgression(source.raspassProgression ?? fallback.raspassProgression, source.raspassProgressionStop);
 }
 
-function normalizeRaspassZeroTricksPool(value, fallback) {
-  if (typeof value === "boolean") return value;
-  if (typeof value === "number") return value > 0;
-  if (typeof value === "string") return value === "true" || Number(value) > 0;
-  return Boolean(fallback);
+function normalizeRaspassZeroTricksPoolPoints(source, fallback) {
+  const explicit = source?.raspassZeroTricksPoolPoints;
+  if (explicit !== undefined && explicit !== null && explicit !== "") {
+    return clampNumber(Math.trunc(Number(explicit)), 0, 100, 0);
+  }
+  const legacy = source?.raspassZeroTricksPool;
+  if (legacy !== undefined && legacy !== null) {
+    if (typeof legacy === "string") return legacy === "true" || Number(legacy) > 0 ? 1 : 0;
+    return legacy === true || Number(legacy) > 0 ? 1 : 0;
+  }
+  const fallbackValue = fallback?.raspassZeroTricksPoolPoints ?? fallback?.raspassZeroTricksPool ?? 0;
+  if (typeof fallbackValue === "boolean") return fallbackValue ? 1 : 0;
+  return clampNumber(Math.trunc(Number(fallbackValue)), 0, 100, 0);
 }
 
 function defaultThemeColor(mode = state.appearanceMode) {
@@ -1091,6 +1870,7 @@ async function resetColorSettings() {
   await clearTableImage();
   applyTheme();
   saveAutosavedGame({ type: "settings-changed", payload: { area: "appearance-reset" } });
+  queueProfilePreferencesSave();
 }
 function bindTableImageControls() {
   if (!el.tableImageDropzone || !el.tableImageInput) return;
@@ -1164,6 +1944,7 @@ function renderTableImagePreview() {
   syncColorResetButton();
   if (activePaletteInput) syncColorPalette(activePaletteInput);
   applySheetLineColorToSvg();
+  applySheetLineColorToSvg(el.tableSettingsPreviewSheet);
 }
 
 async function restoreTableImageFromStorage() {
@@ -1324,6 +2105,7 @@ function updateClothOpacity() {
   state.clothOpacity = normalizeClothOpacity(el.clothOpacity?.value);
   applyTheme();
   saveAutosavedGame();
+  queueProfilePreferencesSave();
 }
 
 function syncTextBackdropEffectsControls() {
@@ -1351,6 +2133,7 @@ function updateTextBackdropEffects() {
   state.textBackdropShadow = el.textBackdropShadow?.checked === true;
   applyTheme();
   saveAutosavedGame();
+  queueProfilePreferencesSave();
 }
 
 function bindColorPaletteControls() {
@@ -1553,12 +2336,12 @@ function logoPaletteForHeader(headerColor) {
     outline: luminance > 0.55 ? "rgba(17, 24, 39, .42)" : "rgba(255, 255, 255, .26)",
   };
 }
-function applySheetLineColorToSvg() {
-  if (!el.poolSheet) return;
+function applySheetLineColorToSvg(svg = el.poolSheet) {
+  if (!svg) return;
   const color = state.lineColor || defaultLineColor();
-  el.poolSheet.style.setProperty("--line", color);
-  el.poolSheet.style.setProperty("--soft-line", color);
-  el.poolSheet.querySelectorAll([
+  svg.style.setProperty("--line", color);
+  svg.style.setProperty("--soft-line", color);
+  svg.querySelectorAll([
     ".sheet-spoke",
     ".sheet-soft",
     ".whist-grid-line",
@@ -1574,6 +2357,7 @@ function applySheetLineColorToSvg() {
 // Theme and control synchronization
 function applyTheme() {
   state.appearanceMode = state.appearanceMode === "dark" ? "dark" : "light";
+  restorePreDashboardGamePalette();
   const dark = state.appearanceMode === "dark";
   const fallbackBg = defaultBackgroundColor();
   const fallbackInk = dark ? "#edf3f8" : "#18202a";
@@ -1639,6 +2423,7 @@ function applyTheme() {
   syncColorResetButton();
   if (activePaletteInput) syncColorPalette(activePaletteInput);
   applySheetLineColorToSvg();
+  applySheetLineColorToSvg(el.tableSettingsPreviewSheet);
 }
 function syncControlsFromState() {
   if (el.convention) el.convention.value = state.convention;
@@ -1665,7 +2450,80 @@ function syncControlsFromState() {
 }
 
 // Game lifecycle and local state mutations
-function startGame() {
+async function openNewGameSetup() {
+  closeProfileMenu();
+  setMobileSidebarOpen(false);
+  if (el.newGameModal?.classList.contains("open")) return;
+  if (gameStarted() && !isDurableAccount(currentAuthUser)) {
+    const confirmed = await requestAppConfirmation({
+      title: "Начать ещё одну партию?",
+      message: "Без аккаунта в меню отображается только текущая партия. Старая партия сохранится на этом устройстве и останется доступна по своей ссылке.",
+      confirmLabel: "Начать новую",
+    });
+    if (!confirmed) return;
+  }
+  // Opening setup is a local UI action. Do not hold the modal behind a slow
+  // Firestore flush; every game mutation has already written an autosave.
+  if (gameStarted()) saveAutosavedGame();
+  newGameSetupSnapshot = gameStarted() ? cloneState() : null;
+  newGameSyncSnapshot = newGameSetupSnapshot ? {
+    activeSharedGameId,
+    restoredSyncMetadata: cloneStateValue(restoredSyncMetadata),
+  } : null;
+  appViewBeforeOverlay = activeAppView;
+  detachRemoteGame();
+  state.convention = "Сочи";
+  state.poolTarget = 20;
+  state.initialPoolTarget = 20;
+  state.scoreCountingMode = "live";
+  state.poolClosingMode = "each";
+  state.players = defaultPlayerNames(3);
+  state.pool = [0, 0, 0];
+  state.mountain = [0, 0, 0];
+  state.whists = state.players.map(() => state.players.map(() => 0));
+  state.lifecycleStatus = "active";
+  state.completedAt = null;
+  state.seats = [];
+  state.participants = [];
+  state.seatAssignments = [];
+  state.creatorParticipantId = null;
+  state.scoringRecordCount = 0;
+  document.body.classList.remove("game-started", "game-completed");
+  renderConventionOptions();
+  el.convention.value = "Сочи";
+  el.poolTarget.value = "20";
+  el.playerCount.value = "3";
+  el.scoreCountingMode.value = "live";
+  el.poolClosingMode.value = "each";
+  renderSetupPlayers();
+  updateSetupConventionSummary();
+  setOverlayOpen(el.newGameModal, true, el.convention);
+}
+
+function cancelNewGameSetup() {
+  if (!el.newGameModal?.classList.contains("open")) return;
+  setOverlayOpen(el.newGameModal, false);
+  if (newGameSetupSnapshot) {
+    Object.assign(state, normalizeState(newGameSetupSnapshot));
+    activeSharedGameId = newGameSyncSnapshot?.activeSharedGameId || state.gameId;
+    restoredSyncMetadata = newGameSyncSnapshot?.restoredSyncMetadata || null;
+    document.body.classList.add("game-started");
+    document.body.classList.toggle("game-completed", state.lifecycleStatus === "completed");
+    restoreState(state);
+    if (state.gameId) {
+      setGameUrl(state.gameId);
+      subscribeRemoteGame(state.gameId);
+    }
+    showAppView(appViewBeforeOverlay === "home" ? "game" : appViewBeforeOverlay);
+  } else {
+    document.body.classList.remove("game-started", "game-completed");
+    showAppView("home");
+  }
+  newGameSetupSnapshot = null;
+  newGameSyncSnapshot = null;
+}
+
+async function startGame() {
   const inputs = [...document.querySelectorAll("[data-player-name]")];
   if (!currentConvention().name.trim()) {
     showMessage("Укажите название конвенции.");
@@ -1693,7 +2551,8 @@ function startGame() {
   state.scoreCountingMode = el.scoreCountingMode.value === "manual" ? "manual" : "live";
   state.scoresCalculated = state.scoreCountingMode === "live";
   state.poolClosingMode = el.poolClosingMode.value === "total" ? "total" : "each";
-  state.players = inputs.map((input, index) => input.value.trim() || `Игрок ${index + 1}`);
+  const defaultNames = defaultPlayerNames(inputs.length);
+  state.players = inputs.map((input, index) => input.value.trim() || defaultNames[index]);
   state.pool = state.players.map(() => 0);
   state.mountain = state.players.map(() => 0);
   state.whists = state.players.map(() => state.players.map(() => 0));
@@ -1701,24 +2560,74 @@ function startGame() {
   state.lastScoreDelta = state.players.map(() => 0);
   state.lastChanged = null;
   state.history = [];
+  state.lifecycleStatus = "active";
+  state.gameTitle = "";
+  state.completedAt = null;
+  state.seats = [];
+  state.participants = [];
+  state.seatAssignments = [];
+  state.creatorParticipantId = null;
+  state.scoringRecordCount = 0;
+  state.conventionStatsId = standardConventionNames().includes(state.convention) ? `standard:${state.convention === "Сочи" ? "sochi" : state.convention === "Питер" ? "piter" : "rostov"}` : `custom:${conventionProfileId(currentConvention())}`;
+  ensureSeatModel();
   state.gameId = generateGameToken();
   state.remoteUpdatedAt = Date.now();
   activeSharedGameId = state.gameId;
+  restoredSyncMetadata = null;
+  lastStagedRemoteState = null;
   storeLastSharedGameId(activeSharedGameId);
   undoStack = [];
   redoStack = [];
   setGameUrl(activeSharedGameId);
   document.body.classList.add("game-started");
+  document.body.classList.remove("game-completed");
+  setOverlayOpen(el.newGameModal, false);
+  newGameSetupSnapshot = null;
+  newGameSyncSnapshot = null;
   closeConventionModal();
   applyTheme();
   renderConventionPanel();
   hydrateSelectors();
   renderRoundRows();
   refresh();
+  showAppView("game");
   saveAutosavedGame({ type: "game-created", payload: {} });
+  window.clearTimeout(remoteSaveTimer);
+  remoteSaveTimer = null;
+  // The very first remote snapshot is part of creating a shared game. Wait for
+  // it here so the sidebar never points at a game document that does not exist
+  // yet. The local autosave above still protects offline starts.
+  await saveRemoteGame({ forceCreate: true });
+  shouldUnhideCurrentGame = true;
+  if (isDurableAccount(currentAuthUser)) {
+    upsertAccountGameOptimistically(currentAccountGameSummary());
+    void rememberCurrentGameNow({ unhide: true }).catch((error) => {
+      logger.warn("New game index update failed", { reason: error?.message });
+    });
+  } else {
+    renderSidebarGames();
+  }
   showMessage("");
   launchSuitFirework(fullPoolTarget());
   window.scrollTo({ top: 0, behavior: "smooth" });
+  if (seatChooserPromptedGameId !== (state.gameId || "local")) openSeatChooser();
+}
+
+function restorePreDashboardGamePalette() {
+  if (state.appearanceMode === "dark") return;
+  const isDashboardDefault = [
+    [state.themeColor, "#1890ff"],
+    [state.buttonTextColor, "#ffffff"],
+    [state.headerButtonColor, "#1890ff"],
+    [state.headerButtonTextColor, "#ffffff"],
+    [state.headerTextColor, "#23282f"],
+    [state.headerColor, "#ffffff"],
+    [state.backgroundColor, "#f0f2f5"],
+  ].every(([actual, expected]) => !actual || String(actual).toLowerCase() === expected);
+  if (!isDashboardDefault) return;
+  state.themeColor = "#2b313a";
+  state.headerButtonColor = "#2b313a";
+  state.backgroundColor = "#ffffff";
 }
 
 function hydrateSelectors() {
@@ -1734,6 +2643,14 @@ function hydrateSelectors() {
 function renderDeclarerButtons() {
   el.declarerButtons.innerHTML = state.players.map((name, index) => (
     `<button type="button" data-declarer="${index}" class="${Number(el.declarer.value || 0) === index ? "active" : ""}">${escapeHtml(name)}</button>`
+  )).join("");
+}
+
+function renderMisereReviewPlayers() {
+  if (!el.misereReviewPlayers) return;
+  const declarer = Number(el.declarer.value || 0);
+  el.misereReviewPlayers.innerHTML = state.players.map((name, index) => (
+    `<button type="button" class="misere-review-player-name ${declarer === index ? "active" : ""}" ${declarer === index ? "aria-current=\"true\"" : ""} disabled>${escapeHtml(name)}</button>`
   )).join("");
 }
 
@@ -1765,11 +2682,45 @@ function renderRoundRows() {
   el.recordDetailsTitle.textContent = isManual ? "Ручной ввод" : "Кто играет";
   el.roundStepTitle.textContent = isMisere ? "Взятки в мизере" : isRaspass ? `Взятки в распасах ${format(raspassContract())}` : "Висты и взятки";
   el.roundRoleColumn.textContent = isMisere || isRaspass ? "Роль" : "Вист";
+  el.roundTrickColumn.textContent = isMisere ? "Результат" : "Взятки";
   el.misereCardsPanel.hidden = !isMisere;
   el.manualPanel.style.display = isManual ? "grid" : "none";
   updateManualTargetState();
 
   el.roundRows.innerHTML = "";
+  el.roundRows.classList.toggle("misere-result-only", isMisere);
+  if (isMisere) {
+    const row = document.createElement("div");
+    row.className = "round-row misere-result-row";
+    row.innerHTML = `
+      <strong>${escapeHtml(state.players[declarer])}</strong>
+      <span class="role-pill">Играет</span>
+      <input type="hidden" data-role="${declarer}" value="Играет">
+      <span class="trick-label">Результат мизера</span>
+      <div class="trick-picker misere-result-picker" data-picker="${declarer}">
+        <button type="button" class="misere-played-button" data-trick-button="${declarer}" data-value="0">Сыграл</button>
+        ${Array.from({ length: 10 }, (_, offset) => {
+          const value = offset + 1;
+          return `<button type="button" data-trick-button="${declarer}" data-value="${value}">${value}</button>`;
+        }).join("")}
+        <input data-tricks="${declarer}" data-misere-result-required="true" type="hidden" value="0">
+      </div>
+    `;
+    el.roundRows.appendChild(row);
+    state.players.forEach((_, index) => {
+      if (index === declarer) return;
+      const hidden = document.createElement("div");
+      hidden.hidden = true;
+      hidden.innerHTML = `
+        <input type="hidden" data-role="${index}" value="${index === restingPlayer ? "Отдыхает" : "Пас"}">
+        <input type="hidden" data-tricks="${index}" value="0">
+      `;
+      el.roundRows.appendChild(hidden);
+    });
+    syncRecordTitle();
+    updateTrickValidation();
+    return;
+  }
   state.players.forEach((player, index) => {
     const row = document.createElement("div");
     row.className = "round-row";
@@ -1897,6 +2848,7 @@ function selectDeclarer(event) {
   if (!button) return;
   el.declarer.value = button.dataset.declarer;
   renderDeclarerButtons();
+  renderMisereReviewPlayers();
   renderRoundRows();
 }
 
@@ -1915,13 +2867,16 @@ const overlayReturnFocus = new WeakMap();
 
 function managedOverlays() {
   return [
+    el.newGameModal,
     el.colorSettingsDrawer,
     el.conventionModal,
     el.rulesModal,
     el.recordModal,
     el.addPoolModal,
     el.scoreConfirmModal,
-    el.appConfirmModal
+    el.accountModal,
+    el.appConfirmModal,
+    el.renameGameModal
   ].filter(Boolean);
 }
 
@@ -1964,7 +2919,10 @@ function setOverlayOpen(container, open, focusTarget = null) {
   const returnFocus = overlayReturnFocus.get(container);
   overlayReturnFocus.delete(container);
   if (returnFocus?.isConnected) {
-    requestAnimationFrame(() => returnFocus.focus({ preventScroll: true }));
+    requestAnimationFrame(() => {
+      const target = returnFocus.getClientRects().length > 0 ? returnFocus : el.mobileMenuButton;
+      target?.focus({ preventScroll: true });
+    });
   }
 }
 
@@ -1992,12 +2950,15 @@ function closeTopOverlay() {
     return;
   }
   if (overlay === el.appConfirmModal) settleAppConfirmation(false);
+  else if (overlay === el.renameGameModal) closeRenameGameDialog();
   else if (overlay === el.scoreConfirmModal) closeScoreConfirmation();
   else if (overlay === el.addPoolModal) closeAddPoolModal();
   else if (overlay === el.recordModal) closeRecordWizard();
+  else if (overlay === el.newGameModal) cancelNewGameSetup();
   else if (overlay === el.rulesModal) closeRulesModal();
   else if (overlay === el.conventionModal) closeConventionModal();
   else if (overlay === el.colorSettingsDrawer) closeColorSettings();
+  else if (overlay === el.accountModal) closeAccountModal();
 }
 
 function installUiBackGuard() {
@@ -2058,6 +3019,15 @@ function consumeTopUiLayer() {
     hideShareQrPopover();
     return true;
   }
+  if (document.body.classList.contains("sidebar-mobile-open")) {
+    setMobileSidebarOpen(false);
+    return true;
+  }
+  if (closeGameActionsMenu({ restoreFocus: true })) return true;
+  if (activeAppView === "account" || activeAppView === "settings") {
+    returnFromAppPage();
+    return true;
+  }
   if (el.appHeader?.classList.contains("menu-open")) {
     closeMobileMenu();
     return true;
@@ -2087,6 +3057,7 @@ function settleAppConfirmation(confirmed) {
 }
 
 function openRecordWizard(type = "") {
+  if (isGameReadOnly() || calculateTotals().every((total) => total.closed)) return;
   if (!gameStarted()) return;
   const requestedType = typeof type === "string" ? type : "";
   const allowedTypes = new Set(["Взятки", "Распасы", "Мизер", "Ручной ввод"]);
@@ -2106,6 +3077,7 @@ function closeRecordWizard() {
 }
 
 function selectPossibleGame(event) {
+  if (isGameReadOnly()) return;
   const card = event.target.closest("[data-record-type]");
   if (!card || !el.possibleGamesList?.contains(card)) return;
   openRecordWizard(card.dataset.recordType || "");
@@ -2149,7 +3121,8 @@ async function installApp() {
 }
 function openColorSettings() {
   syncInstallAppButton();
-  setOverlayOpen(el.colorSettingsDrawer, true, el.closeSettingsButton);
+  appViewBeforeOverlay = activeAppView;
+  navigateAppView("settings");
 }
 
 function toggleMobileMenu() {
@@ -2172,50 +3145,126 @@ function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return;
   const protocol = window.location.protocol;
   const local = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+  if (local) {
+    void navigator.serviceWorker.getRegistrations().then((registrations) =>
+      Promise.all(registrations.map((registration) => registration.unregister()))
+    ).catch(() => {});
+    if ("caches" in window) {
+      void caches.keys().then((keys) => Promise.all(
+        keys.filter((key) => key.startsWith("preference-pwa-")).map((key) => caches.delete(key))
+      )).catch(() => {});
+    }
+    return;
+  }
   if (protocol !== "https:" && !local) return;
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  window.addEventListener("load", async () => {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForUpdate = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!hadController || reloadingForUpdate) return;
+      reloadingForUpdate = true;
+      window.location.reload();
+    });
+    try {
+      const registration = await navigator.serviceWorker.register("/sw.js?v=168", { updateViaCache: "none" });
+      await registration.update();
+    } catch {}
   });
 }
 function closeColorSettings() {
-  setOverlayOpen(el.colorSettingsDrawer, false);
+  returnFromAppPage();
 }
 
-function openConventionModal() {
-  conventionEditSnapshot = JSON.stringify({
-    convention: state.convention,
-    customConventions: state.customConventions
-  });
+function openConventionModal({ createCustom = false } = {}) {
+  if (gameStarted() && (isGameReadOnly() || calculateTotals().every((total) => total.closed))) {
+    showMessage(isGameReadOnly() ? "Завершённая партия доступна только для просмотра." : "Сначала добавьте следующую пулю или завершите партию.");
+    return;
+  }
+  conventionDraft = cloneConvention(currentConvention());
+  if (createCustom) conventionDraft.name = "Своя конвенция";
+  conventionEditSnapshot = JSON.stringify(conventionDraft);
+  conventionDraftDirty = createCustom;
   renderConventionPanel();
   setOverlayOpen(el.conventionModal, true, el.closeConventionButton);
 }
 
 async function closeConventionModal() {
   if (!el.conventionModal?.classList.contains("open")) return;
-  const currentSnapshot = JSON.stringify({
-    convention: state.convention,
-    customConventions: state.customConventions
-  });
-  const changedDuringGame = gameStarted()
-    && conventionEditSnapshot !== null
-    && currentSnapshot !== conventionEditSnapshot;
+  if (conventionDraftDirty) {
+    const confirmed = await requestAppConfirmation({
+      title: "Закрыть без сохранения?",
+      message: "Изменения конвенции не сохранены и будут потеряны.",
+      confirmLabel: "Закрыть"
+    });
+    if (!confirmed) return;
+  }
+  cancelConventionChanges();
+}
+
+function cancelConventionChanges() {
+  setOverlayOpen(el.conventionModal, false);
+  conventionEditSnapshot = null;
+  conventionDraft = null;
+  conventionDraftDirty = false;
+  renderConventionOptions();
+  updateSetupConventionSummary();
+}
+
+async function saveConventionChanges() {
+  if (!conventionDraft) return;
+  const next = cloneConvention(conventionDraft);
+  const unchangedStandard = standardConventionNames().includes(next.name)
+    && JSON.stringify(next) === JSON.stringify(STANDARD_CONVENTIONS[next.name]);
+  if (!unchangedStandard) next.name = uniqueConventionName(next.name || "Своя конвенция", state.customConventions.find((item) => item.name === next.name));
+  const changedDuringGame = gameStarted() && JSON.stringify(next) !== JSON.stringify(currentConvention());
   if (changedDuringGame) {
     const confirmed = await requestAppConfirmation({
       title: "Изменение конвенции",
       message: "Итоговый счёт партии будет пересчитан по новым параметрам. Уже внесённые записи в пулю, гору и висты останутся как записаны.",
-      confirmLabel: "Применить"
+      confirmLabel: "Применить",
     });
     if (!confirmed) return;
   }
-  setOverlayOpen(el.conventionModal, false);
-  conventionEditSnapshot = null;
-  if (changedDuringGame) {
-    refresh();
-    saveAutosavedGame({ type: "convention-changed", payload: { convention: state.convention } });
-  }
+  const index = state.customConventions.findIndex((item) => item.name === next.name);
+  if (index >= 0) state.customConventions[index] = next;
+  else if (!unchangedStandard) state.customConventions.push(next);
+  state.convention = next.name;
+  conventionDraftDirty = false;
+  cancelConventionChanges();
+  queueProfileConventionsSave();
+  refresh();
+  if (gameStarted()) saveAutosavedGame({ type: "convention-changed", payload: { convention: state.convention } });
 }
 function openRulesModal() {
+  renderCurrentConventionRules();
   setOverlayOpen(el.rulesModal, true, el.closeRulesButton);
+}
+
+function navigateRulesSection(event) {
+  const link = event.target.closest('a[href^="#rules-"]');
+  if (!link) return;
+  const target = el.rulesModal.querySelector(link.getAttribute("href"));
+  const content = el.rulesModal.querySelector(".rules-content");
+  const nav = el.rulesModal.querySelector(".rules-nav");
+  if (!target || !content || !nav) return;
+  event.preventDefault();
+  const contentRect = content.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  content.scrollTop += targetRect.top - contentRect.top - 16;
+}
+
+function renderCurrentConventionRules() {
+  if (!el.currentConventionRules) return;
+  const convention = currentConvention();
+  const whist = convention.declarerRemizWhistMode === "greedy" ? "жлобский" : "джентльменский";
+  const responsibility = convention.whistResponsibility === "full" ? "ответственный" : "полуответственный";
+  const raspass = convention.raspassScoringMode === "rostov-whist"
+    ? "минимум взяток получает ростовские висты"
+    : `взятки пишутся в гору по прогрессии ${progressionNotation(convention.raspassProgression)}`;
+  const zeroTricks = convention.raspassZeroTricksPoolPoints > 0
+    ? `Ноль взяток на распасах: +${format(convention.raspassZeroTricksPoolPoints)} в пулю.`
+    : "За ноль взяток на распасах запись в пулю не делается.";
+  el.currentConventionRules.innerHTML = `<p><strong>${escapeHtml(convention.name)}</strong></p><ul><li>Ремиз: ${whist}; вист: ${responsibility}.</li><li>Распасы: ${escapeHtml(raspass)}.</li><li>${zeroTricks}</li><li>Единица пули: ${format(convention.poolUnit)} вистов; единица горы: ${format(convention.mountainUnit)}.</li><li>${convention.gameWinWriteMode === "mountain-first" ? "Сыгранная игра сначала уменьшает гору." : "Сыгранная игра записывается в пулю."}</li></ul>`;
 }
 
 function closeRulesModal() {
@@ -2240,6 +3289,11 @@ function syncTypeChoices() {
 
 function nextStep() {
   if (!el.gameType.value) return;
+  const misereCardCount = selectedMisereCards().length;
+  if (el.gameType.value === "Мизер" && wizardStep === 3 && misereCardCount > 0 && misereCardCount < 10) {
+    showRecordValidation(`Укажите все 10 карт или очистите выбор. Сейчас выбрано: ${misereCardCount}.`);
+    return;
+  }
   const steps = wizardSteps();
   const index = steps.indexOf(wizardStep);
   setWizardStep(steps[Math.min(steps.length - 1, index + 1)]);
@@ -2262,7 +3316,11 @@ function previousStep() {
 function setWizardStep(step) {
   const steps = wizardSteps();
   wizardStep = steps.includes(step) ? step : steps[0];
-  if (wizardStep === 3 && el.gameType.value === "Мизер") renderMisereReviewCards();
+  el.recordModal?.classList.toggle("is-misere-flow", el.gameType.value === "Мизер");
+  if (wizardStep === 3 && el.gameType.value === "Мизер") {
+    renderMisereReviewPlayers();
+    renderMisereReviewCards();
+  }
   document.querySelectorAll(".wizard-step").forEach((section) => {
     if (section.dataset.step === "round") {
       section.hidden = wizardStep !== trickWizardStep();
@@ -2283,6 +3341,7 @@ function setWizardStep(step) {
   el.nextStepButton.style.display = isLastStep ? "none" : "";
   el.addButton.style.display = el.gameType.value && isLastStep ? "" : "none";
   syncRecordTitle();
+  resetRecordHorizontalScroll();
   if (wizardStep !== trickWizardStep()) showRecordValidation("");
   updateTrickValidation();
 }
@@ -2316,23 +3375,100 @@ function firstStepAfterType() {
   return steps[1] || steps[0];
 }
 
+const CLASSIC_CARD_SUITS = {
+  "♠": { slug: "spade", name: "пик", label: "Пики" },
+  "♣": { slug: "club", name: "треф", label: "Трефы" },
+  "♦": { slug: "diamond", name: "бубен", label: "Бубны" },
+  "♥": { slug: "heart", name: "червей", label: "Червы" },
+};
+
+function classicCardMarkup(card) {
+  const [symbol, rank] = String(card || "").split(" ");
+  const suit = CLASSIC_CARD_SUITS[symbol] || CLASSIC_CARD_SUITS["♠"];
+  const rankSlug = String(rank).toLowerCase();
+  return `<img class="classic-card-art" src="/cards/classic/${suit.slug}-${escapeHtml(rankSlug)}.png" width="203" height="288" alt="" aria-hidden="true"><span class="classic-card-state" aria-hidden="true"><span class="ui-icon" data-icon="check"></span></span>`;
+}
+
+function resetRecordHorizontalScroll() {
+  const reset = () => {
+    const panel = el.recordModal?.querySelector(".modal-panel");
+    const currentSection = el.recordModal?.querySelector(".wizard-step:not([hidden])");
+    if (panel) panel.scrollLeft = 0;
+    if (currentSection) currentSection.scrollLeft = 0;
+  };
+  reset();
+  requestAnimationFrame(reset);
+}
+
+function decorateClassicCardButton(button, card) {
+  const [symbol, rank] = String(card || "").split(" ");
+  const suit = CLASSIC_CARD_SUITS[symbol] || CLASSIC_CARD_SUITS["♠"];
+  button.classList.add("classic-playing-card", `classic-playing-card-${suit.slug}`);
+  button.dataset.suit = suit.slug;
+  button.dataset.rank = rank;
+  button.setAttribute("aria-label", `${rank} ${suit.name}`);
+  button.setAttribute("aria-pressed", String(button.classList.contains("active") || button.classList.contains("crossed")));
+  button.innerHTML = classicCardMarkup(card);
+}
+
+function decorateInitialMisereCards() {
+  if (!el.misereCardsPanel) return;
+  el.misereCardsPanel.querySelectorAll("[data-misere-card]").forEach((button) => {
+    decorateClassicCardButton(button, button.dataset.misereCard);
+  });
+  el.misereCardsPanel.querySelectorAll(".misere-card-row").forEach((row) => {
+    const button = row.querySelector("[data-misere-card]");
+    const [symbol] = String(button?.dataset.misereCard || "").split(" ");
+    const suit = CLASSIC_CARD_SUITS[symbol];
+    const label = row.querySelector(":scope > span");
+    if (label && suit) {
+      label.className = "misere-suit-label";
+      label.textContent = suit.label;
+    }
+  });
+  updateMisereCardsCounter();
+}
+
+function renderRulesCardExamples() {
+  document.querySelectorAll("[data-rules-cards]").forEach((hand) => {
+    const cards = String(hand.dataset.rulesCards || "").split(",").map((card) => card.trim()).filter(Boolean);
+    hand.innerHTML = cards.map((card) => {
+      const [symbol, rank] = card.split(" ");
+      const suit = CLASSIC_CARD_SUITS[symbol] || CLASSIC_CARD_SUITS["♠"];
+      return `<span class="classic-playing-card rules-playing-card classic-playing-card-${suit.slug}" role="img" aria-label="${escapeHtml(rank)} ${escapeHtml(suit.name)}">${classicCardMarkup(card)}</span>`;
+    }).join("");
+  });
+}
+
 function toggleMisereCard(event) {
   const button = event.target.closest("[data-misere-card]");
   if (!button) return;
+  const selected = selectedMisereCards();
+  if (!button.classList.contains("active") && selected.length >= 10) {
+    showRecordValidation("В руке игрока ровно 10 карт. Снимите одну из выбранных карт, чтобы заменить её.");
+    return;
+  }
   button.classList.toggle("active");
+  button.setAttribute("aria-pressed", String(button.classList.contains("active")));
+  updateMisereCardsCounter();
+  showRecordValidation("");
   renderMisereReviewCards();
 }
 
 function toggleMisereReviewCard(event) {
   const button = event.target.closest("[data-misere-review-card]");
-  if (!button) return;
+  if (!button || button.disabled || !button.classList.contains("active")) return;
   button.classList.toggle("crossed");
+  button.setAttribute("aria-pressed", String(button.classList.contains("crossed")));
+  resetRecordHorizontalScroll();
 }
 
 function resetMisereCards() {
   el.misereCardsPanel.querySelectorAll("[data-misere-card]").forEach((button) => {
     button.classList.remove("active");
+    button.setAttribute("aria-pressed", "false");
   });
+  updateMisereCardsCounter();
   if (el.misereReviewCards) el.misereReviewCards.innerHTML = "";
 }
 
@@ -2341,35 +3477,45 @@ function selectedMisereCards() {
     .map((button) => button.dataset.misereCard);
 }
 
+function updateMisereCardsCounter() {
+  if (!el.misereCardsCounter) return;
+  const count = selectedMisereCards().length;
+  const selectionLocked = count >= 10;
+  el.misereCardsPanel?.querySelectorAll("[data-misere-card]").forEach((button) => {
+    const unavailable = selectionLocked && !button.classList.contains("active");
+    button.setAttribute("aria-disabled", String(unavailable));
+  });
+  el.misereCardsPanel?.classList.toggle("selection-complete", count === 10);
+  el.misereCardsCounter.textContent = count === 0
+    ? "0 из 10 · можно пропустить"
+    : `${count} из 10`;
+  el.misereCardsCounter.classList.toggle("is-complete", count === 10);
+}
+
 function renderMisereReviewCards() {
   if (!el.misereReviewCards) return;
   const cards = selectedMisereCards();
   const marked = new Set([...el.misereReviewCards.querySelectorAll("[data-misere-review-card].crossed")]
     .map((button) => button.dataset.misereReviewCard));
   const selected = new Set(cards);
-  const suits = [
-    { symbol: "♠", label: "♠️" },
-    { symbol: "♣", label: "♣️" },
-    { symbol: "♦", label: "♦️" },
-    { symbol: "♥", label: "♥️" },
-  ];
+  const suits = ["♠", "♣", "♦", "♥"];
   const ranks = ["A", "K", "Q", "J", "10", "9", "8", "7"];
-  el.misereReviewCards.innerHTML = suits.map(({ symbol, label }) => {
+  el.misereReviewCards.innerHTML = suits.map((symbol) => {
     const buttons = ranks.map((rank) => {
       const card = `${symbol} ${rank}`;
+      const enabled = selected.has(card);
       const classes = [
-        selected.has(card) ? "active" : "",
+        enabled ? "active" : "is-disabled",
         marked.has(card) ? "crossed" : "",
       ].filter(Boolean).join(" ");
-      return `<button type="button" data-misere-review-card="${escapeHtml(card)}" class="${classes}">${escapeHtml(rank)}</button>`;
+      const suit = CLASSIC_CARD_SUITS[symbol] || CLASSIC_CARD_SUITS["♠"];
+      return `<button type="button" data-misere-review-card="${escapeHtml(card)}" data-suit="${suit.slug}" data-rank="${escapeHtml(rank)}" aria-label="${escapeHtml(rank)} ${escapeHtml(suit.name)}" aria-pressed="${marked.has(card)}" class="classic-playing-card classic-playing-card-${suit.slug} ${classes}" ${enabled ? "" : "disabled"}>${classicCardMarkup(card)}</button>`;
     }).join("");
-    return `
-      <div class="misere-card-row">
-        <span>${escapeHtml(label)}</span>
-        <div class="misere-card-buttons">${buttons}</div>
-      </div>
-    `;
+    return buttons;
   }).join("");
+  el.misereReviewPanel?.classList.toggle("cards-not-specified", cards.length === 0);
+  el.misereReviewPanel?.setAttribute("data-empty-hint", cards.length === 0 ? "Карты игрока не указаны" : "");
+  if (el.misereReviewHint) el.misereReviewHint.hidden = cards.length !== 0;
 }
 
 function updateManualTargetState() {
@@ -2499,8 +3645,12 @@ function syncTrickPickerStates() {
     if (!picker) return;
     const restingDisabled = role === "Отдыхает" && !restingTricksAllowed(role);
     const passOnlyDisabled = passOnly && index !== declarer && role === "Пас";
-    const disabled = restingDisabled || passOnlyDisabled || halfWhist;
-    picker.classList.toggle("tricks-skipped", passOnlyDisabled || halfWhist);
+    // Полвист отменяет розыгрыш обычных десяти взяток, но в игре
+    // вчетвером у отдыхающего остаётся отдельная запись за две карты
+    // прикупа, если она включена конвенцией.
+    const halfWhistDisabled = halfWhist && role !== "Отдыхает";
+    const disabled = restingDisabled || passOnlyDisabled || halfWhistDisabled;
+    picker.classList.toggle("tricks-skipped", passOnlyDisabled || halfWhistDisabled);
     picker.querySelectorAll("button").forEach((button) => {
       button.disabled = disabled;
     });
@@ -2509,6 +3659,7 @@ function syncTrickPickerStates() {
 }
 
 function addRecord() {
+  if (isGameReadOnly() || calculateTotals().every((total) => total.closed)) return;
   try {
     showMessage("");
     showRecordValidation("");
@@ -2532,6 +3683,7 @@ function addRecord() {
     closeRecordWizard();
     refresh();
     const eventType = lastRecordOutcome?.type === "manual" ? "manual-adjustment" : "record-added";
+    state.scoringRecordCount = Math.max(0, Number(state.scoringRecordCount || 0)) + 1;
     saveAutosavedGame({ type: eventType, payload: firestoreSafeValue(lastRecordOutcome || {}) });
   } catch (error) {
     showRecordValidation(error.message);
@@ -2634,11 +3786,11 @@ function addMisere() {
   if (tricks[declarer] === 0) {
     applySuccessfulGameWrite(declarer, 10);
     pushHistory(`Мизер: ${state.players[declarer]} сыграл.${cardsSuffix}`);
-    lastRecordOutcome = { type: "misere", success: true, roles: getRoles(), tricks };
+    lastRecordOutcome = { type: "misere", declarer, success: true, roles: getRoles(), tricks };
   } else {
     state.mountain[declarer] += gamePenalty(10) * tricks[declarer];
     pushHistory(`Мизер: ${state.players[declarer]} взял ${tricks[declarer]}.${cardsSuffix}`);
-    lastRecordOutcome = { type: "misere", success: false, roles: getRoles(), tricks };
+    lastRecordOutcome = { type: "misere", declarer, success: false, roles: getRoles(), tricks };
   }
 }
 
@@ -2674,8 +3826,8 @@ function applyRostovRaspassWhists(active, tricks, price) {
 }
 
 function applyRaspassZeroTricksPool(active, tricks) {
-  if (!currentConvention().raspassZeroTricksPool) return;
-  const value = raspassPrice();
+  const value = clampNumber(Math.trunc(Number(currentConvention().raspassZeroTricksPoolPoints)), 0, 100, 0);
+  if (!value) return;
   active.forEach((index) => {
     if (Number(tricks[index] || 0) === 0) state.pool[index] += value;
   });
@@ -2915,11 +4067,13 @@ function refresh() {
     span.textContent = part;
     return span;
   }));
+  if (el.tableSettingsPreviewBadge) el.tableSettingsPreviewBadge.innerHTML = el.closedBadge.innerHTML;
   const caption = `Пуля: ${state.convention} / ${state.players.length} игрока`;
-  el.statusTitle.textContent = fullyClosed ? "Пуля закрыта" : `Игра до ${format(state.poolTarget)}`;
+  el.statusTitle.textContent = isGameReadOnly() ? "Партия завершена" : (fullyClosed ? "Пуля закрыта" : `Игра до ${format(state.poolTarget)}`);
   el.gameCaption.textContent = caption;
   el.gameCaption.hidden = false;
   renderPoolSheet(totals);
+  renderPoolSheet(totals, el.tableSettingsPreviewSheet);
   renderScoreTable(totals);
   renderPossibleGames();
   renderHistory();
@@ -2927,6 +4081,7 @@ function refresh() {
   updateGameControls();
   updateScoreCalculationControls(actualTotals);
   updateAddPoolControls(actualTotals);
+  renderSidebarGames();
   if (actuallyFullyClosed && !wasFullyClosed) {
     launchCelebration();
     showMessage("Пуля закрыта. Можно добавить следующую пулю.");
@@ -2982,7 +4137,9 @@ function buildPossibleGames() {
       chips: [
         `стоимость: ${raspassProgression}`,
         raspassScoringLabel(convention),
-        convention.raspassZeroTricksPool ? "за 0 взяток очки в пулю" : "без записи за 0 взяток",
+        convention.raspassZeroTricksPoolPoints > 0
+          ? `0 взяток: +${format(convention.raspassZeroTricksPoolPoints)} в пулю`
+          : "без записи за 0 взяток",
         `выход: ${exitProgression}`,
         raspassExitIsActive ? `контракт от ${format(availableContractMin)}` : "",
         raspassExitIsActive ? raspassExitConditionLabel(convention) : "",
@@ -2994,7 +4151,7 @@ function buildPossibleGames() {
       title: "Мизер",
       detail: "Не взять ни одной",
       chips: [
-        raspassExitIsActive ? (convention.misereExitsRaspass ? "выводит из распасов" : "не сбрасывает распасы") : "отдельная запись",
+        raspassExitIsActive ? (convention.misereExitsRaspass ? "выводит из распасов" : "не сбрасывает распасы") : "",
         "можно отметить карты",
       ],
     },
@@ -3040,6 +4197,7 @@ function createPossibleGameCard(card) {
   button.className = "possible-game-card";
   button.dataset.recordType = card.type;
   button.dataset.mark = card.mark;
+  button.disabled = isGameReadOnly() || calculateTotals().every((total) => total.closed);
 
   const title = document.createElement("strong");
   title.textContent = card.title;
@@ -3120,12 +4278,20 @@ function updateScoreCalculationControls(actualTotals) {
 }
 
 function updateAddPoolControls(actualTotals) {
-  const visible = gameStarted() && actualTotals.every((total) => total.closed);
+  const fullyClosed = gameStarted() && actualTotals.every((total) => total.closed);
+  const visible = fullyClosed && !isGameReadOnly();
   el.addPoolButton.hidden = !visible;
+  if (el.finishGameButton) {
+    el.finishGameButton.hidden = !gameStarted() || isGameReadOnly();
+    const label = el.finishGameButton.querySelector("span:last-child");
+    if (label) label.textContent = fullyClosed ? "Завершить партию" : "Завершить досрочно";
+  }
+  if (el.gameSeatsButton) el.gameSeatsButton.hidden = !gameStarted() || isGameReadOnly() || state.creatorParticipantId !== localParticipantId();
   if (!visible) closeAddPoolModal();
 }
 
 function openAddPoolModal() {
+  if (isGameReadOnly()) return;
   const fallback = state.initialPoolTarget && state.initialPoolTarget < state.poolTarget
     ? state.poolTarget + state.initialPoolTarget
     : state.poolTarget * 2;
@@ -3140,6 +4306,7 @@ function closeAddPoolModal() {
 }
 
 function addPoolTarget() {
+  if (isGameReadOnly()) return;
   const nextTarget = clampNumber(el.newPoolTarget.value, state.poolTarget + 1, 10000, state.poolTarget + Number(state.initialPoolTarget || state.poolTarget));
   if (nextTarget <= state.poolTarget) {
     showMessage("Новый размер пули должен быть больше текущего.");
@@ -3155,6 +4322,27 @@ function addPoolTarget() {
   closeAddPoolModal();
   refresh();
   saveAutosavedGame({ type: "pool-extended", payload: { poolTarget: nextTarget } });
+}
+
+async function finishCurrentGame() {
+  if (!gameStarted() || isGameReadOnly()) return;
+  const naturallyCompleted = calculateTotals().every((total) => total.closed);
+  const confirmed = await requestAppConfirmation({
+    title: naturallyCompleted ? "Завершить партию?" : "Завершить досрочно?",
+    message: "После завершения нельзя будет добавлять записи, менять конвенцию или продолжать пулю. Это действие необратимо.",
+    confirmLabel: "Завершить",
+  });
+  if (!confirmed) return;
+  state.lifecycleStatus = "completed";
+  state.completedAt = Date.now();
+  pushHistory(naturallyCompleted ? "Партия завершена" : "Партия завершена досрочно");
+  refresh();
+  saveAutosavedGame({ type: naturallyCompleted ? "game-finalized" : "game-finished-early", payload: { completedAt: state.completedAt } });
+  await persistCurrentGameBeforeSwitch();
+  await reconcileCompletedResult(!naturallyCompleted);
+  await refreshAccountGames();
+  if (isDurableAccount(currentAuthUser)) await loadCompletedResults();
+  notify({ type: "info", id: `game-completed:${state.gameId}`, message: "Партия завершена и доступна только для просмотра." });
 }
 
 function requestScoreCalculation() {
@@ -3189,18 +4377,32 @@ function gameStarted() {
   return document.body.classList.contains("game-started");
 }
 
+function isGameReadOnly() {
+  return state.lifecycleStatus === "completed";
+}
+
 function updateGameControls() {
   const disabled = !gameStarted();
+  const readOnly = isGameReadOnly();
+  const closedAwaitingDecision = !readOnly && gameStarted() && calculateTotals().every((total) => total.closed);
   el.openRecordButton.disabled = disabled;
-  el.resetButton.disabled = disabled;
+  el.openRecordButton.disabled = disabled || readOnly || closedAwaitingDecision;
+  el.resetButton.disabled = disabled || readOnly;
   el.reportButton.disabled = disabled;
-  el.floatingRecordButton.disabled = disabled;
+  el.floatingRecordButton.disabled = disabled || readOnly || closedAwaitingDecision;
+  if (el.gameConventionButton) el.gameConventionButton.disabled = disabled || readOnly || closedAwaitingDecision;
+  if (el.gameUndoButton) el.gameUndoButton.disabled = disabled || readOnly || undoStack.length === 0;
+  if (el.gameRedoButton) el.gameRedoButton.disabled = disabled || readOnly || redoStack.length === 0;
+  if (el.gameResetButton) el.gameResetButton.disabled = disabled || readOnly;
   if (el.floatingShareButton) {
     el.floatingShareButton.disabled = disabled;
     el.floatingShareButton.hidden = disabled;
     if (disabled) hideShareQrPopover();
   }
+  if (el.gameLoadInput) el.gameLoadInput.disabled = disabled || readOnly;
+  el.gameLoadLabel?.classList.toggle("is-disabled", disabled || readOnly);
   el.saveButton.textContent = gameStarted() ? "Сохранить игру" : "Сохранить конвенцию";
+  document.body.classList.toggle("game-completed", readOnly && gameStarted());
 }
 
 function calculateTotals() {
@@ -3287,9 +4489,9 @@ function appendChangedValue(values, value) {
 }
 
 // SVG score-sheet rendering
-function renderPoolSheet(totals) {
+function renderPoolSheet(totals, svg = el.poolSheet) {
   ensureScoreLog();
-  const svg = el.poolSheet;
+  if (!svg) return;
   const sheetLineColor = state.lineColor || defaultLineColor();
   svg.style.setProperty("--line", sheetLineColor);
   svg.style.setProperty("--soft-line", sheetLineColor);
@@ -3306,7 +4508,8 @@ function renderPoolSheet(totals) {
   if (totals.length === 5) {
     drawFivePlayerSheet(svg, totals, center);
     applySheetTextBackdrops(svg);
-    applySheetLineColorToSvg();
+    applySheetLineColorToSvg(svg);
+    if (svg === el.poolSheet) bindInlinePlayerNameTargets(svg);
     return;
   }
 
@@ -3323,7 +4526,8 @@ function renderPoolSheet(totals) {
   svg.appendChild(textCentered(center.x, center.y + centerValueOffset, format(state.poolTarget), "sector-name center-value"));
   svg.appendChild(textCentered(center.x, center.y + centerLabelOffset, poolKindLabel, "sector-small center-label"));
   applySheetTextBackdrops(svg);
-  applySheetLineColorToSvg();
+  applySheetLineColorToSvg(svg);
+  if (svg === el.poolSheet) bindInlinePlayerNameTargets(svg);
 }
 
 function drawFivePlayerSheet(svg, totals, center) {
@@ -3377,13 +4581,17 @@ function drawFivePlayerSheet(svg, totals, center) {
 }
 
 function drawFivePlayerSlot(svg, total, cfg) {
-  const group = node("g", {});
+  const group = node("g", { class: "five-player-slot" });
   if (cfg.rotate) group.setAttribute("transform", `rotate(${cfg.rotate} ${cfg.x} ${cfg.y})`);
   svg.appendChild(group);
   const cardWidth = cfg.width || 280;
   const cardHeight = cfg.height || 220;
   group.appendChild(node("rect", { x: cfg.x - cardWidth / 2, y: cfg.y - cardHeight / 2, width: cardWidth, height: cardHeight, rx: 6, class: "five-player-card" }));
-  group.appendChild(text(cfg.x, cfg.y - 66, `${cfg.seat} · ${total.name}`, "sector-name five-name", "middle"));
+  const name = text(cfg.x, cfg.y - 66, `${cfg.seat} · ${total.name}`, "sector-name five-name editable-player-name", "middle");
+  name.setAttribute("data-inline-player-index", total.index);
+  name.setAttribute("tabindex", "0");
+  name.setAttribute("role", "button");
+  group.appendChild(name);
   drawScoreText(group, cfg.x, cfg.y - 10, total, cfg.y - 40);
   group.appendChild(sequenceText(cfg.x - 48, cfg.y - 20, "△", scoreHistory("mountain", total.index), "pool-track five-pool-track", "middle"));
   group.appendChild(sequenceText(cfg.x + 48, cfg.y - 20, "▶", scoreHistory("pool", total.index), "pool-track five-pool-track", "middle"));
@@ -3537,7 +4745,7 @@ function drawClassicSlot(svg, slot) {
   svg.appendChild(whistGroup);
   drawWhistSummary(whistGroup, cfg, total);
 
-  drawSlotLabel(svg, cfg, total.name);
+  drawSlotLabel(svg, cfg, total.name, total.index);
   drawSlotScore(svg, cfg, total);
   drawPoolMountainTracks(svg, slot.side, total);
 
@@ -3546,9 +4754,9 @@ function drawClassicSlot(svg, slot) {
   }
 }
 
-function drawSlotLabel(svg, cfg, label) {
+function drawSlotLabel(svg, cfg, label, playerIndex) {
   const g = CLASSIC_LAYOUT;
-  const group = node("g", { class: "classic-label-combo" });
+  const group = node("g", { class: "classic-label-combo editable-player-name", "data-inline-player-index": playerIndex, tabindex: "0", role: "button" });
   if (cfg.labelRotate) group.setAttribute("transform", `rotate(${cfg.labelRotate} ${cfg.labelX} ${cfg.labelY})`);
   group.appendChild(node("rect", {
     x: cfg.labelX - g.labelBlockWidth / 2,
@@ -4032,14 +5240,150 @@ function renderScoreTable(totals) {
   });
   el.scoreBody.innerHTML = sortedTotals.map((total) => `
     <tr>
-      <td>${escapeHtml(total.name)}</td>
+      <td><span class="score-player editable-player-name" role="button" tabindex="0" data-inline-player-index="${total.index}">${participantAvatarHtml(participantForPlayer(total.index))}<span>${escapeHtml(total.name)}</span></span></td>
       <td>${format(total.pool)}</td>
       <td>${format(total.mountain)}</td>
       <td>${format(total.written)}</td>
       <td class="${total.net >= 0 ? "positive" : "negative"}">${scoreCellHtml(total)}</td>
     </tr>
   `).join("");
+  bindInlinePlayerNameTargets(el.scoreBody);
 }
+
+function canEditPlayerName(playerIndex) {
+  if (!gameStarted() || isGameReadOnly()) return false;
+  ensureSeatModel();
+  if (state.creatorParticipantId === localParticipantId()) return true;
+  const assignment = participantSeat(state.seatAssignments, localParticipantId());
+  const seat = assignment && state.seats.find((item) => item.id === assignment.seatId);
+  return seat?.playerIndex === Number(playerIndex);
+}
+
+function bindInlinePlayerNameTargets(root) {
+  root?.querySelectorAll("[data-inline-player-index]").forEach((target) => {
+    const index = Number(target.dataset.inlinePlayerIndex);
+    target.classList.toggle("is-name-editable", canEditPlayerName(index));
+    target.addEventListener("click", (event) => beginInlinePlayerNameEdit(index, event.currentTarget));
+    target.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") { event.preventDefault(); beginInlinePlayerNameEdit(index, event.currentTarget); }
+    });
+  });
+}
+
+function beginInlinePlayerNameEdit(playerIndex, target) {
+  if (!canEditPlayerName(playerIndex) || document.querySelector(".inline-player-name-editor")) return;
+  const editor = document.createElement("span");
+  editor.className = "inline-player-name-editor";
+  editor.contentEditable = "plaintext-only";
+  editor.textContent = state.players[playerIndex] || "";
+  editor.setAttribute("role", "textbox");
+  editor.setAttribute("aria-label", `Имя игрока ${playerIndex + 1}`);
+  editor.setAttribute("aria-multiline", "false");
+  const svgTarget = target instanceof SVGElement;
+  let host = target;
+  let originalText = target;
+  let foreignObject = null;
+  if (svgTarget) {
+    originalText = target.matches("text") ? target : target.querySelector("text.sector-name, text.five-name");
+    const bbox = originalText.getBBox();
+    const editorWidth = Math.max(80, bbox.width + 16);
+    const editorHeight = Math.max(36, bbox.height + 10);
+    foreignObject = node("foreignObject", {
+      x: bbox.x + bbox.width / 2 - editorWidth / 2,
+      y: bbox.y + bbox.height / 2 - editorHeight / 2,
+      width: editorWidth,
+      height: editorHeight,
+      class: "inline-player-name-host",
+    });
+    foreignObject.appendChild(editor);
+    host = target.matches("text") ? target.parentNode : target;
+    host.appendChild(foreignObject);
+  } else {
+    originalText = target.querySelector(":scope > span:last-child") || target;
+    target.classList.add("is-inline-editing");
+    target.appendChild(editor);
+  }
+  const typography = getComputedStyle(originalText);
+  editor.style.fontFamily = typography.fontFamily;
+  editor.style.fontSize = typography.fontSize;
+  editor.style.fontWeight = typography.fontWeight;
+  editor.style.lineHeight = typography.lineHeight;
+  editor.style.letterSpacing = typography.letterSpacing;
+  originalText.style.visibility = "hidden";
+  editor.focus();
+  const moveCaretToEnd = () => {
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  };
+  moveCaretToEnd();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const value = editor.textContent.trim();
+    originalText.style.visibility = "";
+    target.classList.remove("is-inline-editing");
+    (foreignObject || editor).remove();
+    if (!save || !value || value === state.players[playerIndex]) return;
+    const seat = state.seats.find((item) => item.playerIndex === playerIndex);
+    state.players[playerIndex] = value;
+    if (seat) seat.nameLocked = true;
+    const participant = participantForPlayer(playerIndex);
+    if (participant) participant.name = value;
+    refresh();
+    saveAutosavedGame({ type: "player-renamed", payload: { seatId: seat?.id || null, playerIndex, name: value } });
+    await persistCurrentGameBeforeSwitch();
+  };
+  editor.addEventListener("input", () => {
+    if (editor.textContent.length <= 40) return;
+    editor.textContent = editor.textContent.slice(0, 40);
+    moveCaretToEnd();
+  });
+  editor.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") { event.preventDefault(); void finish(true); }
+    if (event.key === "Escape") { event.preventDefault(); void finish(false); }
+  });
+  editor.addEventListener("blur", () => void finish(true), { once: true });
+}
+
+async function reconcileCompletedResult(finishedEarly = false) {
+  if (!isDurableAccount(currentAuthUser) || !userGameRepository || state.lifecycleStatus !== "completed") return;
+  ensureSeatModel();
+  const assignment = participantSeat(state.seatAssignments, localParticipantId());
+  const seat = assignment && state.seats.find((item) => item.id === assignment.seatId);
+  if (!seat) return;
+  const totals = calculateTotals();
+  const own = totals.find((item) => item.index === seat.playerIndex);
+  if (!own) return;
+  const max = Math.max(...totals.map((item) => item.net));
+  const min = Math.min(...totals.map((item) => item.net));
+  const allEqual = max === min;
+  await userGameRepository.saveCompletedResult(currentAuthUser, { gameId: state.gameId, conventionStatsId: state.conventionStatsId || `custom:${state.convention}`, net: own.net, won: !allEqual && own.net === max, lost: !allEqual && own.net === min, positive: own.net > 0, negative: own.net < 0, zero: own.net === 0, finishedEarly, completedAt: Number(state.completedAt || Date.now()) });
+}
+
+const PARTICIPANT_AVATAR_FALLBACK_HTML = `<span class="score-avatar score-avatar-fallback" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.25"></circle><path d="M5.5 19c.8-3.6 3-5.4 6.5-5.4s5.7 1.8 6.5 5.4"></path></svg></span>`;
+
+function participantAvatarHtml(participant) {
+  // Google profile photos (lh3.googleusercontent.com) are often refused when a Referer
+  // is sent, so request them without one.
+  if (participant?.avatarUrl) return `<img class="score-avatar" src="${escapeHtml(participant.avatarUrl)}" alt="" referrerpolicy="no-referrer">`;
+  return PARTICIPANT_AVATAR_FALLBACK_HTML;
+}
+
+// A photo that still fails to load (expired URL, offline) falls back to the person icon
+// instead of a broken image. Image errors do not bubble, hence the capture listener.
+document.addEventListener("error", (event) => {
+  const target = event.target;
+  if (target instanceof HTMLImageElement && target.classList.contains("score-avatar")) {
+    target.outerHTML = PARTICIPANT_AVATAR_FALLBACK_HTML;
+  } else if (target instanceof HTMLImageElement && target.id === "accountAvatar") {
+    target.hidden = true;
+  }
+}, true);
 
 function scoreCellHtml(total) {
   const delta = scoreDeltaFor(total);
@@ -4060,9 +5404,10 @@ function historyItemHtml(item) {
 }
 
 async function resetScores() {
+  if (isGameReadOnly()) return;
   const confirmed = await requestAppConfirmation({
     title: "Очистить партию?",
-    message: "Все очки и журнал будут удалены. Это действие нельзя отменить.",
+    message: "Все очки и журнал этой партии будут очищены. Саму партию и её общую ссылку мы сохраним.",
     confirmLabel: "Очистить",
     danger: true
   });
@@ -4078,87 +5423,13 @@ async function resetScores() {
   state.scoresCalculated = state.scoreCountingMode !== "manual";
   state.raspassLevel = 0;
   state.history = [];
-  state.gameId = null;
-  state.remoteUpdatedAt = null;
-  detachRemoteGame();
-  clearGameUrl();
-  undoStack = [];
-  redoStack = [];
-  document.body.classList.remove("game-started");
   closeConventionModal();
-  clearAutosavedGame();
-  activeSharedGameId = null;
   refresh();
+  saveAutosavedGame({ type: "manual-adjustment", payload: { area: "game-reset" } });
 }
 
 async function newGame() {
-  if (currentGameNeedsResetWarning()) {
-    const confirmed = await requestAppConfirmation({
-      title: "Начать новую игру?",
-      message: "Текущая партия ещё не завершена. Новая игра сбросит очки и журнал.",
-      confirmLabel: "Начать новую"
-    });
-    if (!confirmed) return;
-  }
-  state.convention = "Сочи";
-  state.poolTarget = 20;
-  state.initialPoolTarget = 20;
-  state.raspassLevel = 0;
-  state.appearanceMode = "light";
-  Object.assign(state, defaultThemeColors("light"));
-  state.clothOpacity = DEFAULT_CLOTH_OPACITY;
-  state.textBackdropOpacity = DEFAULT_TEXT_BACKDROP_OPACITY;
-  state.textBackdropShadow = DEFAULT_TEXT_BACKDROP_SHADOW;
-  state.scoreCountingMode = "live";
-  state.scoresCalculated = true;
-  state.poolClosingMode = "each";
-  state.players = ["Игрок 1", "Игрок 2", "Игрок 3"];
-  state.pool = [0, 0, 0];
-  state.mountain = [0, 0, 0];
-  state.whists = [
-    [0, 0, 0],
-    [0, 0, 0],
-    [0, 0, 0],
-  ];
-  state.scoreLog = createScoreLog();
-  state.lastScoreDelta = state.players.map(() => 0);
-  state.lastChanged = null;
-  state.history = [];
-  state.gameId = null;
-  state.remoteUpdatedAt = null;
-  detachRemoteGame();
-  clearGameUrl();
-  undoStack = [];
-  redoStack = [];
-  document.body.classList.remove("game-started");
-  closeConventionModal();
-  clearAutosavedGame();
-  activeSharedGameId = null;
-  renderConventionOptions();
-  el.convention.value = state.convention;
-  el.poolTarget.value = String(state.poolTarget);
-  el.themeColor.value = state.themeColor;
-  el.buttonTextColor.value = state.buttonTextColor;
-  el.headerButtonColor.value = state.headerButtonColor;
-  el.headerButtonTextColor.value = state.headerButtonTextColor;
-  el.headerTextColor.value = state.headerTextColor;
-  el.headerColor.value = state.headerColor;
-  el.backgroundColor.value = state.backgroundColor;
-  el.tableColor.value = state.tableColor;
-  el.clothColor.value = state.clothColor;
-  el.textBackdropColor.value = state.textBackdropColor;
-  el.lineColor.value = state.lineColor;
-  syncClothOpacityControl();
-  syncTextBackdropEffectsControls();
-  el.scoreCountingMode.value = state.scoreCountingMode;
-  el.poolClosingMode.value = state.poolClosingMode;
-  el.playerCount.value = "3";
-  applyTheme();
-  renderSetupPlayers();
-  hydrateSelectors();
-  renderRoundRows();
-  refresh();
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  await openNewGameSetup();
 }
 
 function currentGameNeedsResetWarning() {
@@ -4178,7 +5449,7 @@ function saveGame() {
   }
   const snapshot = syncCoordinator?.currentSnapshot();
   downloadJson("preferans.pref.json", {
-    format: "preferans-game-v2",
+    format: "preferans-game-v3",
     schemaVersion: GAME_SCHEMA_VERSION,
     gameId: state.gameId,
     revision: Number(restoredSyncMetadata?.revision ?? snapshot?.revision ?? 0),
@@ -4218,10 +5489,11 @@ function loadGame(event) {
         event.target.value = "";
         return;
       }
-      const loadedState = loaded?.format === "preferans-game-v2" && loaded?.state ? loaded.state : loaded;
+      const versionedGame = ["preferans-game-v2", "preferans-game-v3"].includes(loaded?.format);
+      const loadedState = versionedGame && loaded?.state ? loaded.state : loaded;
       activeSharedGameId = null;
       Object.assign(state, normalizeState(loadedState));
-      restoredSyncMetadata = loaded?.format === "preferans-game-v2"
+      restoredSyncMetadata = versionedGame
         ? {
             revision: Number(loaded.revision || 0),
             stateHash: String(loaded.stateHash || ""),
@@ -4231,6 +5503,7 @@ function loadGame(event) {
       undoStack = [];
       redoStack = [];
       document.body.classList.add("game-started");
+      document.body.classList.toggle("game-completed", state.lifecycleStatus === "completed");
       activeSharedGameId = normalizeGameId(state.gameId);
       if (activeSharedGameId) {
         storeLastSharedGameId(activeSharedGameId);
@@ -4287,16 +5560,757 @@ function importConventionFile(source) {
 }
 
 // Firestore collaboration and remote state synchronization
-function setupRemoteSync() {
+function accountPanelElement() {
+  return document.querySelector(".account-panel");
+}
+
+function mountAccountPanel(container, { dialog = false } = {}) {
+  const panel = accountPanelElement();
+  if (!panel || !container) return panel;
+  if (panel.parentElement !== container) container.appendChild(panel);
+  panel.setAttribute("role", dialog ? "dialog" : "region");
+  if (dialog) panel.setAttribute("aria-modal", "true");
+  else panel.removeAttribute("aria-modal");
+  const close = el.closeAccountButton;
+  if (close) {
+    close.classList.toggle("account-page-back", !dialog);
+    close.classList.toggle("close-button", dialog);
+    close.setAttribute("aria-label", dialog ? "Закрыть" : "Назад");
+    close.innerHTML = dialog
+      ? '<span class="ui-icon" data-icon="close" aria-hidden="true"></span>'
+      : '<span class="ui-icon" data-icon="back" aria-hidden="true"></span><span>Назад</span>';
+  }
+  return panel;
+}
+
+function openAccountModal() {
+  if (!isDurableAccount(currentAuthUser)) {
+    setAccountAuthMode(isPendingEmailAccount(currentAuthUser) ? "verify-email" : "sign-in");
+    const panel = mountAccountPanel(el.accountModal, { dialog: true });
+    setMobileSidebarOpen(false);
+    setOverlayOpen(el.accountModal, true, accountReady ? (isPendingEmailAccount(currentAuthUser) ? el.resendVerificationButton : el.googleSignInButton) : panel);
+    if (isPendingEmailAccount(currentAuthUser)) startVerificationWatch();
+    return;
+  }
+  mountAccountPanel(el.accountPage);
+  showAccountSection("overview");
+  appViewBeforeOverlay = activeAppView;
+  closeProfileMenu();
+  navigateAppView("account");
+  void refreshAccountGames();
+}
+
+function showAccountSection(section) {
+  const games = section === "games";
+  if (el.accountOverviewSection) el.accountOverviewSection.hidden = games;
+  if (el.accountGamesSection) el.accountGamesSection.hidden = !games;
+  el.accountOverviewTab?.classList.toggle("is-active", !games);
+  el.accountGamesTab?.classList.toggle("is-active", games);
+  el.accountOverviewTab?.setAttribute("aria-selected", games ? "false" : "true");
+  el.accountGamesTab?.setAttribute("aria-selected", games ? "true" : "false");
+}
+
+function closeAccountModal() {
+  stopVerificationWatch();
+  if (el.accountModal?.classList.contains("open")) {
+    setOverlayOpen(el.accountModal, false);
+    mountAccountPanel(el.accountPage);
+  } else if (activeAppView === "account") {
+    returnFromAppPage();
+  }
+  setAccountMessage("");
+}
+
+function isPendingEmailAccount(user) {
+  return Boolean(user && !user.isAnonymous && !isDurableAccount(user));
+}
+
+function setAccountAuthMode(mode) {
+  accountAuthMode = ["sign-in", "sign-up", "reset-password", "verify-email"].includes(mode) ? mode : "sign-in";
+  renderAccountState();
+}
+
+function toggleEmailAuthMode() {
+  setAccountAuthMode(accountAuthMode === "sign-in" ? "sign-up" : "sign-in");
+  setAccountMessage("");
+  requestAnimationFrame(() => el.accountEmail?.focus());
+}
+
+function renderAccountAuthMode() {
+  const pending = isPendingEmailAccount(currentAuthUser);
+  const durable = isDurableAccount(currentAuthUser);
+  const mode = pending ? "verify-email" : accountAuthMode;
+  const titles = { "sign-in": "Вход", "sign-up": "Создать аккаунт", "reset-password": "Сброс пароля", "verify-email": "Подтвердите email" };
+  const intros = {
+    "sign-in": "Играть можно без регистрации. Вход нужен, чтобы видеть свои партии на разных устройствах.",
+    "sign-up": "Создайте аккаунт, чтобы синхронизировать партии между устройствами.",
+    "reset-password": "Укажите email — мы отправим ссылку для создания нового пароля."
+  };
+  if (el.accountTitle) el.accountTitle.textContent = durable && !accountSignInInProgress ? "Профиль" : titles[mode];
+  if (el.accountIntro && intros[mode]) el.accountIntro.textContent = intros[mode];
+  if (el.googleSignInButton) el.googleSignInButton.hidden = mode !== "sign-in";
+  if (el.accountDivider) el.accountDivider.hidden = mode !== "sign-in";
+  if (el.accountPasswordField) el.accountPasswordField.hidden = mode === "reset-password";
+  if (el.accountPassword) {
+    el.accountPassword.required = mode !== "reset-password";
+    el.accountPassword.autocomplete = mode === "sign-up" ? "new-password" : "current-password";
+  }
+  if (el.emailSignInButton) el.emailSignInButton.textContent = mode === "sign-up" ? "Создать аккаунт" : mode === "reset-password" ? "Отправить ссылку" : "Войти";
+  if (el.emailRegisterButton) el.emailRegisterButton.textContent = mode === "sign-in" ? "Создать аккаунт" : "Назад ко входу";
+  if (el.passwordResetButton) el.passwordResetButton.hidden = mode !== "sign-in";
+  if (el.verificationEmail) el.verificationEmail.textContent = currentAuthUser?.email || "указанный адрес";
+}
+
+function startVerificationWatch() {
+  stopVerificationWatch();
+  if (!isPendingEmailAccount(currentAuthUser)) return;
+  verificationPollTimer = window.setInterval(() => {
+    if (document.visibilityState === "visible" && el.accountModal?.classList.contains("open")) void refreshAccountVerification({ silent: true });
+  }, 5000);
+}
+
+function stopVerificationWatch() {
+  window.clearInterval(verificationPollTimer);
+  verificationPollTimer = null;
+}
+
+async function handleAuthUserChanged(user) {
+  currentAuthUser = user;
+  accountReady = true;
+  renderAccountState();
+  if (!user || !userGameRepository || user.isAnonymous) {
+    accountGames = [];
+    renderSidebarGames();
+    return;
+  }
+  try {
+    if (user && !user.isAnonymous && gameStarted()) {
+      ensureSeatModel();
+      const participant = currentParticipant();
+      if (participant) {
+        const identity = participantIdentity();
+        const changed = participant.userId !== user.uid || participant.avatarUrl !== identity.avatarUrl;
+        participant.userId = user.uid;
+        participant.avatarUrl = identity.avatarUrl;
+        if (!participant.name) participant.name = identity.name;
+        if (changed) saveAutosavedGame({ type: "participant-linked", payload: { participantId: participant.id } });
+      }
+    }
+    await userGameRepository.updateProfile(user);
+    if (isDurableAccount(user)) {
+      await loadAccountProfileData(user);
+      await rememberCurrentGameNow({ unhide: true });
+      await refreshAccountGames();
+    }
+  } catch (error) {
+    logger.warn("Account profile update failed", { reason: error?.message });
+  }
+}
+
+function renderAccountState() {
+  if (!el.accountButton) return;
+  const user = currentAuthUser;
+  const registered = Boolean(user && !user.isAnonymous);
+  const durable = isDurableAccount(user);
+  const pending = isPendingEmailAccount(user);
+  document.body.classList.toggle("guest-account", !registered);
+  el.sidebarProfileButton?.setAttribute("aria-haspopup", durable ? "menu" : "dialog");
+  el.accountLoading.hidden = accountReady;
+  el.accountGuestView.hidden = !accountReady || (registered && !accountSignInInProgress);
+  if (el.accountVerificationView) el.accountVerificationView.hidden = !accountReady || !pending || accountSignInInProgress;
+  el.accountUserView.hidden = !accountReady || !durable || accountSignInInProgress;
+  renderAccountAuthMode();
+  el.accountButton.textContent = registered ? accountButtonLabel(user) : "Войти";
+  el.accountButton.setAttribute("aria-label", registered ? `Аккаунт: ${accountButtonLabel(user)}` : "Войти или зарегистрироваться");
+  if (el.sidebarProfileName) el.sidebarProfileName.textContent = registered ? accountButtonLabel(user) : "Войти";
+  el.sidebarProfileButton?.setAttribute("aria-label", registered ? `\u041f\u0440\u043e\u0444\u0438\u043b\u044c: ${accountButtonLabel(user)}` : "\u0412\u043e\u0439\u0442\u0438");
+  if (el.sidebarProfileHint) el.sidebarProfileHint.textContent = registered ? (user.email || "Аккаунт") : "";
+  if (el.sidebarAvatar) el.sidebarAvatar.textContent = registered ? accountButtonLabel(user).slice(0, 1).toUpperCase() : "";
+  if (el.profileSignOutButton) el.profileSignOutButton.hidden = !registered;
+  if (!registered) {
+    renderSidebarGames();
+    return;
+  }
+
+  el.accountDisplayName.textContent = user.displayName || user.email?.split("@")[0] || "Пользователь";
+  el.accountEmailLabel.textContent = user.email || "Аккаунт Google";
+  if (user.photoURL) {
+    el.accountAvatar.src = user.photoURL;
+    el.accountAvatar.hidden = false;
+  } else {
+    el.accountAvatar.removeAttribute("src");
+    el.accountAvatar.hidden = true;
+  }
+  el.myGamesSection.hidden = !durable;
+  el.legacyImportSection.hidden = !durable || !legacyGameCandidates().some((candidate) => !accountGames.some((game) => game.gameId === candidate.gameId));
+  if (durable) renderLegacyGameCandidates();
+  renderSidebarGames();
+}
+
+function accountButtonLabel(user) {
+  const label = String(user?.displayName || user?.email || "Аккаунт").trim();
+  return label.length > 22 ? `${label.slice(0, 20)}…` : label;
+}
+
+function profilePreferencesFromState() {
+  return {
+    appearanceMode: state.appearanceMode === "dark" ? "dark" : "light",
+    themeColor: state.themeColor,
+    buttonTextColor: state.buttonTextColor,
+    sidebarButtonColor: state.headerButtonColor,
+    sidebarButtonTextColor: state.headerButtonTextColor,
+    sidebarTextColor: state.headerTextColor,
+    sidebarColor: state.headerColor,
+    backgroundColor: state.backgroundColor,
+    tableColor: state.tableColor,
+    clothColor: state.clothColor,
+    fieldTextColor: state.fieldTextColor,
+    clothOpacity: state.clothOpacity,
+    textBackdropColor: state.textBackdropColor,
+    textBackdropOpacity: state.textBackdropOpacity,
+    textBackdropShadow: state.textBackdropShadow,
+    lineColor: state.lineColor,
+  };
+}
+
+function loadLocalProfileData() {
+  try {
+    const preferences = restorePreDashboardInterfacePalette(JSON.parse(localStorage.getItem("preferans.profile.interface.v1") || "null"));
+    if (preferences?.__restoredPreDashboard) {
+      delete preferences.__restoredPreDashboard;
+      localStorage.setItem("preferans.profile.interface.v1", JSON.stringify(preferences));
+    }
+    if (preferences) applyProfilePreferences(preferences);
+    const conventions = JSON.parse(localStorage.getItem("preferans.profile.conventions.v1") || "[]");
+    if (Array.isArray(conventions) && conventions.length) {
+      const byName = new Map([...state.customConventions, ...conventions.map(normalizeConventionConfig)].map((item) => [item.name, item]));
+      state.customConventions = [...byName.values()];
+    }
+  } catch (error) {
+    logger.warn("Local profile restore failed", { reason: error?.message });
+  }
+}
+
+function applyProfilePreferences(preferences) {
+  if (!preferences) return;
+  state.appearanceMode = preferences.appearanceMode === "dark" ? "dark" : "light";
+  state.themeColor = preferences.themeColor || state.themeColor;
+  state.buttonTextColor = preferences.buttonTextColor || state.buttonTextColor;
+  state.headerButtonColor = preferences.sidebarButtonColor || state.headerButtonColor;
+  state.headerButtonTextColor = preferences.sidebarButtonTextColor || state.headerButtonTextColor;
+  state.headerTextColor = preferences.sidebarTextColor || state.headerTextColor;
+  state.headerColor = preferences.sidebarColor || state.headerColor;
+  state.backgroundColor = preferences.backgroundColor || state.backgroundColor;
+  state.tableColor = preferences.tableColor || state.tableColor;
+  state.clothColor = preferences.clothColor || state.clothColor;
+  state.fieldTextColor = preferences.fieldTextColor || state.fieldTextColor;
+  state.clothOpacity = normalizeClothOpacity(preferences.clothOpacity);
+  state.textBackdropColor = preferences.textBackdropColor || state.textBackdropColor;
+  state.textBackdropOpacity = normalizeTextBackdropOpacity(preferences.textBackdropOpacity);
+  state.textBackdropShadow = preferences.textBackdropShadow === true;
+  state.lineColor = preferences.lineColor || state.lineColor;
+  syncControlsFromState();
+  applyTheme();
+  refresh();
+}
+
+async function loadAccountProfileData(user) {
+  if (!userGameRepository || !isDurableAccount(user)) return;
+  const [preferences, conventions, profile, results] = await Promise.all([
+    userGameRepository.loadPreferences(user),
+    userGameRepository.listConventions(user),
+    userGameRepository.loadAccountProfile(user),
+    userGameRepository.listCompletedResults(user),
+  ]);
+  const firstName = document.getElementById("accountFirstName");
+  const lastName = document.getElementById("accountLastName");
+  if (firstName) firstName.value = profile.firstName;
+  if (lastName) lastName.value = profile.lastName;
+  renderAccountStats(results);
+  if (preferences) applyProfilePreferences(restorePreDashboardInterfacePalette(preferences));
+  else await userGameRepository.savePreferences(user, profilePreferencesFromState());
+  if (conventions.length) {
+    const remote = conventions.map((item) => ({ ...normalizeConventionConfig(item.config), name: item.name, profileId: item.id }));
+    const byName = new Map([...state.customConventions, ...remote].map((item) => [item.name, item]));
+    state.customConventions = [...byName.values()];
+  } else if (state.customConventions.length) {
+    await Promise.all(state.customConventions.map((convention) => saveProfileConvention(convention, user)));
+  }
+  renderConventionOptions();
+}
+
+function restorePreDashboardInterfacePalette(preferences) {
+  if (!preferences || preferences.appearanceMode === "dark") return preferences;
+  const isDashboardDefault = [
+    [preferences.themeColor, "#1890ff"],
+    [preferences.buttonTextColor, "#ffffff"],
+    [preferences.sidebarButtonColor, "#1890ff"],
+    [preferences.sidebarButtonTextColor, "#ffffff"],
+    [preferences.sidebarTextColor, "#23282f"],
+    [preferences.sidebarColor, "#ffffff"],
+    [preferences.backgroundColor, "#f0f2f5"],
+  ].every(([actual, expected]) => !actual || actual.toLowerCase() === expected);
+  if (!isDashboardDefault) return preferences;
+  return {
+    ...preferences,
+    themeColor: "#2b313a",
+    sidebarButtonColor: "#2b313a",
+    backgroundColor: "#ffffff",
+    __restoredPreDashboard: true,
+  };
+}
+
+function aggregateResults(results) {
+  return results.reduce((total, item) => ({ games: total.games + 1, net: total.net + Number(item.net || 0), wins: total.wins + Number(item.won), losses: total.losses + Number(item.lost), positive: total.positive + Number(item.positive), negative: total.negative + Number(item.negative), zero: total.zero + Number(item.zero), early: total.early + Number(item.finishedEarly) }), { games: 0, net: 0, wins: 0, losses: 0, positive: 0, negative: 0, zero: 0, early: 0 });
+}
+
+function renderAccountStats(results) {
+  const container = document.getElementById("accountStatsSummary");
+  const breakdown = document.getElementById("accountStatsBreakdown");
+  if (!container || !breakdown) return;
+  const total = aggregateResults(results);
+  container.innerHTML = [["Партий", total.games], ["Общий итог", formatSigned(total.net)], ["Побед", total.wins], ["Поражений", total.losses], ["Плюсовых", total.positive], ["Минусовых", total.negative]].map(([label, value]) => `<div class="account-stat"><strong>${value}</strong><span>${label}</span></div>`).join("");
+  const groups = new Map();
+  results.forEach((item) => { const key = item.conventionStatsId || "custom:unknown"; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(item); });
+  breakdown.innerHTML = [...groups].map(([key, items]) => { const value = aggregateResults(items); const label = key === "standard:sochi" ? "Сочи" : key === "standard:piter" ? "Питер" : key === "standard:rostov" ? "Ростов" : "Своя конвенция"; return `<p><strong>${label}</strong>: ${value.games} партий, итог ${formatSigned(value.net)}, побед ${value.wins}, поражений ${value.losses}</p>`; }).join("");
+}
+
+async function saveAccountProfile(event) {
+  event.preventDefault();
+  if (!isDurableAccount(currentAuthUser) || !userGameRepository || !authService) return;
+  const firstName = document.getElementById("accountFirstName").value.trim();
+  const lastName = document.getElementById("accountLastName").value.trim();
+  if (!firstName) { setAccountMessage("Укажите имя.", true); return; }
+  await userGameRepository.saveAccountProfile(currentAuthUser, { firstName, lastName });
+  currentAuthUser = await authService.updateCurrentProfile(firstName, lastName);
+  renderAccountState();
+  setAccountMessage("Профиль сохранён.");
+}
+
+document.getElementById("accountProfileForm")?.addEventListener("submit", saveAccountProfile);
+document.getElementById("cancelAccountProfileButton")?.addEventListener("click", () => { if (isDurableAccount(currentAuthUser)) void loadAccountProfileData(currentAuthUser); });
+
+function queueProfilePreferencesSave() {
+  window.clearTimeout(profileSaveTimer);
+  const preferences = profilePreferencesFromState();
+  try { localStorage.setItem("preferans.profile.interface.v1", JSON.stringify(preferences)); } catch {}
+  if (!userGameRepository || !isDurableAccount(currentAuthUser)) return;
+  const user = currentAuthUser;
+  profileSaveTimer = window.setTimeout(() => {
+    if (currentAuthUser?.uid !== user.uid) return;
+    void userGameRepository.savePreferences(user, preferences).catch((error) => logger.warn("Profile preferences save failed", { reason: error?.message }));
+  }, 350);
+}
+
+function conventionProfileId(convention) {
+  if (convention.profileId) return String(convention.profileId);
+  const normalized = String(convention.name || "custom").toLowerCase().replace(/[^a-zа-яё0-9]+/gi, "-").replace(/^-|-$/g, "").slice(0, 36) || "custom";
+  convention.profileId = `${normalized}-${Math.abs(hashString(convention.name || normalized)).toString(36)}`;
+  return convention.profileId;
+}
+
+function hashString(value) {
+  return [...String(value)].reduce((hash, char) => ((hash * 31) + char.charCodeAt(0)) | 0, 0);
+}
+
+async function saveProfileConvention(convention, user = currentAuthUser) {
+  if (!userGameRepository || !isDurableAccount(user) || standardConventionNames().includes(convention.name)) return;
+  await userGameRepository.saveConvention(user, {
+    id: conventionProfileId(convention),
+    name: convention.name,
+    config: firestoreSafeValue(convention),
+    updatedAt: Date.now(),
+  });
+}
+
+function queueProfileConventionsSave() {
+  try { localStorage.setItem("preferans.profile.conventions.v1", JSON.stringify(state.customConventions)); } catch {}
+  if (!isDurableAccount(currentAuthUser)) return;
+  state.customConventions.forEach((convention) => void saveProfileConvention(convention));
+}
+
+function setAccountUnavailable(message, { retry = false } = {}) {
+  accountReady = false;
+  currentAuthUser = null;
+  if (el.accountLoading) {
+    el.accountLoading.hidden = false;
+    el.accountLoading.textContent = message;
+  }
+  if (el.retryAccountButton) el.retryAccountButton.hidden = !retry;
+  renderAccountState();
+}
+
+function setAccountMessage(message, error = false) {
+  if (!el.accountMessage) return;
+  el.accountMessage.textContent = message || "";
+  el.accountMessage.classList.toggle("is-error", Boolean(error));
+}
+
+function setAccountBusy(busy) {
+  el.accountPage?.classList.toggle("is-busy", Boolean(busy));
+  accountPanelElement()?.querySelectorAll("button, input").forEach((control) => {
+    if (control === el.closeAccountButton) return;
+    control.disabled = Boolean(busy);
+  });
+}
+
+async function runAccountAction(action, successMessage = "") {
+  if (!authService) {
+    setAccountMessage("Firebase Auth недоступен. Локальная партия продолжает работать.", true);
+    return null;
+  }
+  setAccountBusy(true);
+  setAccountMessage("");
+  try {
+    const result = await action();
+    if (successMessage) setAccountMessage(successMessage);
+    return result;
+  } catch (error) {
+    logger.warn("Account action failed", { reason: error?.message, code: error?.code });
+    setAccountMessage(authErrorMessage(error), true);
+    return null;
+  } finally {
+    setAccountBusy(false);
+  }
+}
+
+async function signInWithGoogleAccount() {
+  accountSignInInProgress = true;
+  const result = await runAccountAction(() => authService.signInWithGoogle());
+  if (!result) { accountSignInInProgress = false; renderAccountState(); return; }
+  await handleAuthUserChanged(result.user);
+  finishSuccessfulSignIn("Аккаунт Google подключён. Партии доступны на этом устройстве.");
+}
+
+async function signInWithEmailAccount(event) {
+  event?.preventDefault();
+  const email = el.accountEmail.value.trim();
+  const password = el.accountPassword.value;
+  accountSignInInProgress = true;
+  const result = await runAccountAction(() => authService.signInWithEmail(email, password));
+  if (!result) { accountSignInInProgress = false; renderAccountState(); return; }
+  el.accountPassword.value = "";
+  await handleAuthUserChanged(result.user);
+  if (isPendingEmailAccount(result.user)) {
+    accountSignInInProgress = false;
+    setAccountAuthMode("verify-email");
+    startVerificationWatch();
+    setAccountMessage("Подтвердите email, чтобы включить синхронизацию.");
+    return;
+  }
+  finishSuccessfulSignIn("Вход выполнен.");
+}
+
+async function submitEmailAuth(event) {
+  event.preventDefault();
+  if (accountAuthMode === "sign-up") return registerEmailAccount();
+  if (accountAuthMode === "reset-password") return resetAccountPassword();
+  return signInWithEmailAccount(event);
+}
+
+function finishSuccessfulSignIn(message) {
+  // The auth observer and the explicit sign-in handler may finish in either order.
+  // Always leave the authentication dialog and restore the application view.
+  accountSignInInProgress = false;
+  renderAccountState();
+  setOverlayOpen(el.accountModal, false);
+  mountAccountPanel(el.accountPage);
+  setAccountMessage("");
+  showAppView(gameStarted() ? "game" : "home");
+  notify({ type: "success", id: "account-signed-in", message });
+  requestAnimationFrame(() => {
+    setOverlayOpen(el.accountModal, false);
+    showAppView(gameStarted() ? "game" : "home");
+  });
+}
+
+async function registerEmailAccount() {
+  const email = el.accountEmail.value.trim();
+  const password = el.accountPassword.value;
+  if (!el.accountEmail.reportValidity() || !el.accountPassword.reportValidity()) return;
+  const result = await runAccountAction(() => authService.registerWithEmail(email, password));
+  if (!result) return;
+  el.accountPassword.value = "";
+  await handleAuthUserChanged(result.user);
+  setAccountAuthMode("verify-email");
+  startVerificationWatch();
+  setAccountMessage(result.verificationSent
+    ? "Ссылка для подтверждения отправлена."
+    : "Аккаунт создан, но письмо не удалось отправить. Нажмите «Отправить повторно».", !result.verificationSent);
+}
+
+async function resetAccountPassword() {
+  const email = el.accountEmail.value.trim();
+  if (!email) {
+    el.accountEmail.focus();
+    el.accountEmail.reportValidity();
+    return;
+  }
+  const result = await runAccountAction(() => authService.resetPassword(email));
+  if (result !== null) setAccountMessage("Ссылка для сброса пароля отправлена. Проверьте входящие и папку «Спам».");
+}
+
+async function resendAccountVerification() {
+  if (Date.now() < verificationResendUntil) return;
+  const result = await runAccountAction(() => authService.resendVerification());
+  if (result) {
+    verificationResendUntil = Date.now() + 60000;
+    setAccountMessage("Новое письмо для подтверждения отправлено.");
+    updateVerificationResendButton();
+  }
+}
+
+function updateVerificationResendButton() {
+  if (!el.resendVerificationButton) return;
+  const seconds = Math.max(0, Math.ceil((verificationResendUntil - Date.now()) / 1000));
+  el.resendVerificationButton.disabled = seconds > 0;
+  el.resendVerificationButton.textContent = seconds > 0 ? `Отправить повторно через ${seconds} с` : "Отправить повторно";
+  if (seconds > 0) window.setTimeout(updateVerificationResendButton, 1000);
+}
+
+async function refreshAccountVerification({ silent = false } = {}) {
+  const user = await runAccountAction(() => authService.refreshUser());
+  if (!user) return;
+  await handleAuthUserChanged(user);
+  if (isDurableAccount(user)) {
+    stopVerificationWatch();
+    finishSuccessfulSignIn("Email подтверждён. Синхронизация включена.");
+  } else if (!silent) {
+    setAccountMessage("Подтверждение пока не получено.", true);
+  }
+}
+
+async function signOutAccount() {
+  const result = await runAccountAction(() => authService.signOutAccount());
+  if (result === null) return;
+  currentAuthUser = null;
+  accountGames = [];
+  renderAccountState();
+  closeAccountModal();
+  notify({
+    type: "warning",
+    id: "account-signed-out",
+    message: "Вы вышли из аккаунта. Игра продолжает сохраняться локально."
+  });
+}
+
+async function deleteAccount() {
+  closeAccountModal();
+  const confirmed = await requestAppConfirmation({
+    title: "Удалить аккаунт?",
+    message: "Профиль и список «Мои партии» будут удалены. Сами общие партии останутся доступны по секретным ссылкам.",
+    confirmLabel: "Удалить",
+    danger: true,
+  });
+  if (!confirmed || !currentAuthUser || currentAuthUser.isAnonymous) return;
+  const deletingUser = currentAuthUser;
+  try {
+    await userGameRepository?.deleteUserIndex(deletingUser);
+    await authService.deleteCurrentAccount();
+    currentAuthUser = null;
+    accountGames = [];
+    renderAccountState();
+    showMessage("Аккаунт удалён. Локальная игра сохранена.");
+  } catch (error) {
+    logger.warn("Account deletion failed", { reason: error?.message });
+    openAccountModal();
+    setAccountMessage(authErrorMessage(error), true);
+  }
+}
+
+async function refreshAccountGames() {
+  if (!userGameRepository || !isDurableAccount(currentAuthUser)) return;
+  el.myGamesEmpty.textContent = "Загружаем партии…";
+  el.myGamesEmpty.hidden = false;
+  try {
+    accountGames = await userGameRepository.listGames(currentAuthUser);
+    renderAccountGames();
+    renderSidebarGames();
+    renderLegacyGameCandidates();
+  } catch (error) {
+    el.myGamesEmpty.textContent = "Не удалось загрузить список партий.";
+    logger.warn("Account games load failed", { reason: error?.message });
+  }
+}
+
+function renderAccountGames() {
+  el.myGamesList.innerHTML = accountGames.map((game) => `
+    <li class="my-game-item">
+      <button class="my-game-open" type="button" data-open-account-game="${escapeHtml(game.gameId)}">
+        <strong>${escapeHtml(gameTitleFromSummary(game))}</strong>
+        <span>${escapeHtml(game.convention)} · Пуля до ${format(game.poolTarget)}</span>
+        <small>${game.players.length} игрока · ${game.lifecycleStatus === "completed" ? "Завершена" : "В процессе"}${game.lastOpenedAt ? ` · ${formatAccountDate(game.lastOpenedAt)}` : ""}</small>
+      </button>
+      <button class="my-game-forget icon-button" type="button" data-forget-account-game="${escapeHtml(game.gameId)}" aria-label="Скрыть партию">×</button>
+    </li>
+  `).join("");
+  el.myGamesEmpty.textContent = "Сохранённых партий пока нет.";
+  el.myGamesEmpty.hidden = accountGames.length > 0;
+}
+
+async function handleAccountGameAction(event) {
+  const openButton = event.target.closest("[data-open-account-game]");
+  if (openButton) {
+    const gameId = normalizeGameId(openButton.dataset.openAccountGame);
+    if (!gameId) return;
+    await switchToGame(gameId);
+    return;
+  }
+  const forgetButton = event.target.closest("[data-forget-account-game]");
+  if (!forgetButton || !isDurableAccount(currentAuthUser)) return;
+  const gameId = normalizeGameId(forgetButton.dataset.forgetAccountGame);
+  if (!gameId) return;
+  await hideAccountGame(gameId);
+}
+
+function legacyGameCandidates() {
+  try {
+    return discoverLocalGameSummaries(localStorage, {
+      sharedPrefix: SHARED_AUTOSAVE_PREFIX,
+      primaryKeys: [AUTOSAVE_KEY, PRIMARY_AUTOSAVE_BACKUP_KEY],
+    });
+  } catch (error) {
+    logger.warn("Local account game discovery failed", { reason: error?.message });
+    return [];
+  }
+}
+
+function renderLegacyGameCandidates() {
+  if (!isDurableAccount(currentAuthUser)) return;
+  const known = new Set(accountGames.map((game) => game.gameId));
+  const candidates = legacyGameCandidates().filter((game) => !known.has(game.gameId));
+  el.legacyImportSection.hidden = candidates.length === 0;
+  el.legacyGamesList.innerHTML = candidates.map((game) => `
+    <label class="legacy-game-option">
+      <input type="checkbox" value="${escapeHtml(game.gameId)}">
+      <span><strong>${escapeHtml(game.convention)}</strong><small>${escapeHtml(game.players.join(" · ") || "Партия")}</small></span>
+    </label>
+  `).join("");
+}
+
+async function importSelectedLegacyGames() {
+  if (!userGameRepository || !isDurableAccount(currentAuthUser)) return;
+  const selected = new Set([...el.legacyGamesList.querySelectorAll('input[type="checkbox"]:checked')].map((input) => input.value));
+  if (!selected.size) {
+    setAccountMessage("Отметьте хотя бы одну партию.", true);
+    return;
+  }
+  const candidates = legacyGameCandidates().filter((game) => selected.has(game.gameId));
+  const result = await runAccountAction(() => Promise.all(candidates.map((game) => userGameRepository.rememberGame(currentAuthUser, game))));
+  if (!result) return;
+  setAccountMessage(`Добавлено партий: ${candidates.length}.`);
+  await refreshAccountGames();
+}
+
+function queueRememberCurrentGame() {
+  window.clearTimeout(rememberGameTimer);
+  if (!gameStarted() || !isDurableAccount(currentAuthUser) || !userGameRepository) return;
+  const accountUser = currentAuthUser;
+  rememberGameTimer = window.setTimeout(() => {
+    if (currentAuthUser?.uid !== accountUser.uid) return;
+    const unhide = shouldUnhideCurrentGame;
+    void rememberCurrentGameNow({ unhide, user: accountUser }).catch((error) => {
+      logger.warn("Account game index update failed", { reason: error?.message });
+    });
+  }, 500);
+}
+
+function upsertAccountGameOptimistically(summary) {
+  if (!summary) return null;
+  const item = { ...summary, lastOpenedAt: Date.now(), hiddenAt: 0 };
+  accountGames = [item, ...accountGames.filter((game) => game.gameId !== item.gameId)];
+  renderSidebarGames();
+  renderAccountGames();
+  return item;
+}
+
+async function loadCompletedResults() {
+  if (!userGameRepository || !isDurableAccount(currentAuthUser)) return [];
+  const results = await userGameRepository.listCompletedResults(currentAuthUser);
+  renderAccountStats(results);
+  return results;
+}
+
+async function rememberCurrentGameNow({ unhide = false, user = currentAuthUser } = {}) {
+  if (!gameStarted() || !isDurableAccount(user)) return false;
+  const summary = currentAccountGameSummary();
+  if (!summary) return false;
+  upsertAccountGameOptimistically(summary);
+  if (!userGameRepository) return true;
+  await userGameRepository.rememberGame(user, summary, { unhide });
+  if (unhide) shouldUnhideCurrentGame = false;
+  return true;
+}
+function currentAccountGameSummary() {
+  const gameId = normalizeGameId(state.gameId);
+  if (!gameId) return null;
+  ensureSeatModel();
+  const ownSeat = participantSeat(state.seatAssignments, localParticipantId());
+  return {
+    gameId,
+    gameTitle: String(state.gameTitle || "").trim() || undefined,
+    convention: state.convention,
+    players: state.players.map(String),
+    poolTarget: Number(state.poolTarget || 0),
+    revision: Number(syncCoordinator?.currentSnapshot()?.revision || restoredSyncMetadata?.revision || 0),
+    updatedAt: Number(state.remoteUpdatedAt || Date.now()),
+    lifecycleStatus: state.lifecycleStatus === "completed" ? "completed" : "active",
+    completedAt: state.lifecycleStatus === "completed" ? Number(state.completedAt || 0) || null : null,
+    participantId: localParticipantId(),
+    seatId: ownSeat?.seatId,
+  };
+}
+
+function formatAccountDate(timestamp) {
+  return new Date(timestamp).toLocaleDateString("ru-RU", { day: "2-digit", month: "2-digit", year: "numeric" });
+}
+
+function authErrorMessage(error) {
+  const code = String(error?.code || "");
+  const messages = {
+    "auth/invalid-credential": "Неверный email или пароль.",
+    "auth/wrong-password": "Неверный email или пароль.",
+    "auth/user-not-found": "Неверный email или пароль.",
+    "auth/email-already-in-use": "Этот email уже зарегистрирован. Используйте кнопку «Войти».",
+    "auth/credential-already-in-use": "Этот аккаунт уже существует. Выполните вход вместо регистрации.",
+    "auth/weak-password": "Пароль не соответствует требованиям безопасности.",
+    "auth/invalid-email": "Проверьте адрес электронной почты.",
+    "auth/popup-closed-by-user": "Окно Google было закрыто до завершения входа.",
+    "auth/popup-blocked": "Браузер заблокировал окно Google. Разрешите всплывающие окна и повторите.",
+    "auth/network-request-failed": "Нет связи с Firebase. Проверьте подключение к сети.",
+    "auth/requires-recent-login": "Для этого действия нужно выйти и войти в аккаунт заново.",
+    "auth/too-many-requests": "Слишком много попыток. Подождите и повторите позже.",
+  };
+  return messages[code] || error?.message || "Не удалось выполнить действие с аккаунтом.";
+}
+
+async function retryAccountConnection() {
+  if (el.retryAccountButton) el.retryAccountButton.hidden = true;
+  if (el.accountLoading) {
+    el.accountLoading.hidden = false;
+    el.accountLoading.textContent = "Повторно подключаем вход…";
+  }
+  sessionStorage.removeItem("preferans.test.remote-disabled");
+  await setupRemoteSync();
+}
+async function setupRemoteSync() {
   const params = new URLSearchParams(window.location.search);
+  const useFirebaseEmulator = params.has("emulator");
   const remoteTestKey = "preferans.test.remote-disabled";
-  if (params.has("remote")) sessionStorage.removeItem(remoteTestKey);
   if (params.has("no-remote")) sessionStorage.setItem(remoteTestKey, "1");
+  else sessionStorage.removeItem(remoteTestKey);
   const hasInjectedCompat = Boolean(window.firebase?.initializeApp && window.firebase?.firestore);
-  if (!hasInjectedCompat && (window.__PREFERANS_DISABLE_REMOTE__ || sessionStorage.getItem(remoteTestKey) === "1")) return;
+  const automatedLocalRun = navigator.webdriver && !params.has("remote") && !useFirebaseEmulator && !hasInjectedCompat;
+  if (!hasInjectedCompat && (automatedLocalRun || window.__PREFERANS_DISABLE_REMOTE__ || sessionStorage.getItem(remoteTestKey) === "1")) {
+    setAccountUnavailable("Вход отключён в этом тестовом режиме.");
+    return;
+  }
   const config = window.FIREBASE_CONFIG;
   const hasConfig = config && config.apiKey && !String(config.apiKey).includes("YOUR_");
-  if (!hasConfig) return;
+  if (!hasConfig) {
+    setAccountUnavailable("Firebase не настроен.");
+    return;
+  }
   try {
     // Playwright injects a compat-shaped fake. Production uses the modular SDK
     // so Firebase is part of the Vite dependency graph and can be type-checked.
@@ -4304,17 +6318,34 @@ function setupRemoteSync() {
       if (!window.firebase.apps.length) window.firebase.initializeApp(config);
       remoteDb = window.firebase.firestore();
       remoteDb.settings({ ignoreUndefinedProperties: true, experimentalAutoDetectLongPolling: true, merge: true });
+      setAccountUnavailable("Вход недоступен в режиме совместимости.");
     } else {
+      authService = new AuthService(config, { emulator: useFirebaseEmulator });
+      currentAuthUser = await authService.start((user) => {
+        void handleAuthUserChanged(user);
+      });
+      userGameRepository = new UserGameRepository({ config, emulator: useFirebaseEmulator });
       remoteRepository = new FirestoreGameRepository({
         config,
+        emulator: useFirebaseEmulator,
         normalizeLegacyState: (value) => normalizeState(value || {}),
       });
     }
     remoteAvailable = true;
+    if (el.retryAccountButton) el.retryAccountButton.hidden = true;
+    accountReady = Boolean(authService);
+    renderAccountState();
+    if (currentAuthUser) await handleAuthUserChanged(currentAuthUser);
   } catch (error) {
     remoteAvailable = false;
+    authService?.stop?.();
+    authService = null;
+    userGameRepository = null;
     remoteDb = null;
     remoteRepository = null;
+    accountReady = false;
+    const detail = useFirebaseEmulator && error?.message ? ` Причина: ${error.message}` : "";
+    setAccountUnavailable(`Не удалось подключить вход. Локальная игра продолжает работать.${detail}`, { retry: true });
     logger.error("Firebase initialization failed", { reason: error?.message });
   }
 }
@@ -4338,6 +6369,7 @@ function generateGameToken() {
 function setGameUrl(gameId) {
   if (!gameId || !window.history?.replaceState) return;
   const url = new URL("game/", APP_ROOT_URL);
+  preserveRuntimeUrlParams(url);
   url.searchParams.set("game", gameId);
   window.history.replaceState({ ...(window.history.state || {}) }, "", url);
   uiBackGuardUrl = window.location.href;
@@ -4346,8 +6378,16 @@ function setGameUrl(gameId) {
 function clearGameUrl() {
   if (!window.history?.replaceState) return;
   const url = new URL(APP_ROOT_URL);
+  preserveRuntimeUrlParams(url);
   window.history.replaceState({ ...(window.history.state || {}) }, "", (url.pathname + url.search + url.hash) || ".");
   uiBackGuardUrl = window.location.href;
+}
+
+function preserveRuntimeUrlParams(url) {
+  const currentParams = new URLSearchParams(window.location.search);
+  if (currentParams.has("emulator")) {
+    url.searchParams.set("emulator", currentParams.get("emulator") || "1");
+  }
 }
 
 function remoteGameRef(gameId = state.gameId) {
@@ -4355,6 +6395,7 @@ function remoteGameRef(gameId = state.gameId) {
 }
 
 function detachRemoteGame() {
+  modularSyncGeneration += 1;
   syncCoordinator?.stop();
   syncCoordinator = null;
   if (typeof remoteUnsubscribe === "function") remoteUnsubscribe();
@@ -4395,31 +6436,32 @@ function subscribeRemoteGame(gameId = state.gameId) {
 async function loadRemoteGame(gameId) {
   if (!remoteAvailable || (!remoteDb && !remoteRepository)) {
     showMessage("Firebase не подключён. Проверьте firebase-config.js и подключение к сети.");
-    return;
+    return false;
   }
   if (remoteRepository) {
-    await startModularSync(gameId, false);
-    return;
+    return startModularSync(gameId, false);
   }
   try {
     const snapshot = await loadRemoteSnapshotWithRetry(gameId);
     if (!snapshot.exists) {
       showMessage("Игра по ссылке не найдена. Возможно, ссылка создана до подключения Firebase.");
-      return;
+      return false;
     }
     const remoteStateValue = remoteStateFromSnapshot(snapshot.data() || {});
     if (!remoteStateValue) {
       showMessage("Игра по ссылке повреждена или сохранена в старом формате.");
-      return;
+      return false;
     }
     setGameUrl(gameId);
     applyingRemoteState = true;
     applyRemoteGameState(remoteStateValue, gameId);
     applyingRemoteState = false;
     subscribeRemoteGame(gameId);
+    return true;
   } catch (error) {
     console.warn("Remote game load failed", error);
     showMessage("Не удалось загрузить игру по ссылке. Проверьте Firestore и правила доступа.");
+    return false;
   }
 }
 
@@ -4441,6 +6483,7 @@ async function loadRemoteSnapshotWithRetry(gameId, attempts = 3) {
 function remoteGameState() {
   const snapshot = cloneState();
   const keys = [
+    "gameTitle",
     "convention",
     "poolTarget",
     "initialPoolTarget",
@@ -4459,6 +6502,15 @@ function remoteGameState() {
     "customConventions",
     "gameId",
     "remoteUpdatedAt",
+    "lifecycleStatus",
+    "completedAt",
+    "seatModelVersion",
+    "seats",
+    "participants",
+    "seatAssignments",
+    "creatorParticipantId",
+    "scoringRecordCount",
+    "conventionStatsId",
   ];
   return keys.reduce((result, key) => {
     result[key] = snapshot[key];
@@ -4492,7 +6544,12 @@ function applyRemoteGameState(remoteState, gameId) {
   const normalized = normalizeState(remoteState);
   Object.assign(state, normalized, localUi, { gameId });
   document.body.classList.add("game-started");
+  document.body.classList.toggle("game-completed", state.lifecycleStatus === "completed");
   restoreState(state);
+  // A background snapshot must refresh the game without navigating away from
+  // an account/settings page that the user is currently reading.
+  if (activeAppView !== "account" && activeAppView !== "settings") showAppView("game");
+  queueRememberCurrentGame();
 }
 
 function remoteStateFromSnapshot(data) {
@@ -4512,15 +6569,25 @@ function queueRemoteSave() {
   remoteSaveTimer = window.setTimeout(saveRemoteGame, 150);
 }
 
-async function saveRemoteGame() {
+async function saveRemoteGame(options = {}) {
+  const forceCreate = options?.forceCreate === true;
   if (remoteRepository) {
-    if (!syncCoordinator) await startModularSync(state.gameId, true);
+    const hadCoordinator = Boolean(syncCoordinator && syncCoordinator.currentSnapshot().gameId === state.gameId);
+    if (!hadCoordinator) {
+      const started = await startModularSync(state.gameId, true);
+      if (!started) return;
+      // startModularSync creates and commits revision 1 when the document is
+      // absent. Do not immediately append a second empty game-created event.
+      if (forceCreate) return;
+    }
     if (!syncCoordinator) return;
     const after = remoteGameState();
     const before = lastStagedRemoteState || after;
-    if (canonicalJson(before) === canonicalJson(after)) return;
+    // A freshly created game must establish its Firestore document even when
+    // the coordinator was bootstrapped from the identical local snapshot.
+    if (canonicalJson(before) === canonicalJson(after) && !forceCreate && pendingRemoteCommand?.type !== "game-created") return;
     lastStagedRemoteState = cloneStateValue(after);
-    const command = pendingRemoteCommand;
+    const command = forceCreate ? { type: "game-created", payload: {} } : pendingRemoteCommand;
     pendingRemoteCommand = { type: "settings-changed", payload: {} };
     try {
       await syncCoordinator.stage(command, before, after);
@@ -4547,9 +6614,25 @@ async function saveRemoteGame() {
 }
 
 async function startModularSync(gameId, preferLocal) {
-  if (!remoteRepository || !gameId) return;
-  if (syncCoordinator && syncCoordinator.currentSnapshot().gameId === gameId) return;
+  if (modularSyncStartPromise && modularSyncStartGameId === gameId) return modularSyncStartPromise;
+  if (syncCoordinator && syncCoordinator.currentSnapshot().gameId === gameId) return true;
   detachRemoteGame();
+  modularSyncStartGameId = gameId;
+  const generation = modularSyncGeneration;
+  const task = startModularSyncInternal(gameId, preferLocal, generation);
+  modularSyncStartPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (modularSyncStartPromise === task) {
+      modularSyncStartPromise = null;
+      modularSyncStartGameId = null;
+    }
+  }
+}
+
+async function startModularSyncInternal(gameId, preferLocal, generation = modularSyncGeneration) {
+  if (!remoteRepository || !gameId) return false;
   const localState = remoteGameState();
   let remote = null;
   try {
@@ -4558,8 +6641,15 @@ async function startModularSync(gameId, preferLocal) {
     logger.warn("Remote game load failed", { reason: error?.message });
     if (!preferLocal) {
       showMessage("Не удалось загрузить игру по ссылке. Проверьте Firestore и правила доступа.");
-      return;
+      return false;
     }
+  }
+
+  if (generation !== modularSyncGeneration) return false;
+
+  if (!remote && !preferLocal) {
+    showMessage("Игра по ссылке не найдена. Возможно, ссылка устарела или партия скрыта владельцем.");
+    return false;
   }
 
   const pending = restoredSyncMetadata?.pendingEvents || [];
@@ -4578,6 +6668,8 @@ async function startModularSync(gameId, preferLocal) {
       state: localState,
       stateHash: await hashValue(localState),
       updatedAt: Number(localState.remoteUpdatedAt || Date.now()),
+      lifecycleStatus: localState.lifecycleStatus === "completed" ? "completed" : "active",
+      completedAt: localState.lifecycleStatus === "completed" ? Number(localState.completedAt || 0) || null : null,
     };
   }
   if (remote && !mustKeepLocal) {
@@ -4623,6 +6715,7 @@ async function startModularSync(gameId, preferLocal) {
     }, remote.state, localState);
   }
   setGameUrl(gameId);
+  return true;
 }
 
 function updateSyncStatus(status) {
@@ -4935,10 +7028,7 @@ async function shareCurrentGame(event) {
     }
   }
   await copyText(url);
-  showMessage("Ссылка скопирована в буфер");
-  window.setTimeout(() => {
-    if (el.message.textContent === "Ссылка скопирована в буфер") showMessage("");
-  }, 5000);
+  notify({ type: "success", id: "share-copied", message: "Ссылка скопирована в буфер" });
 }
 
 async function copyReport() {
@@ -4955,8 +7045,7 @@ async function copyReport() {
     ...state.history.map(historyItemPlainText),
   ];
   await copyText(lines.join("\n"));
-  showMessage("Отчёт скопирован.");
-  setTimeout(() => showMessage(""), 1800);
+  notify({ type: "success", id: "report-copied", message: "Отчёт скопирован." });
 }
 
 function historyItemPlainText(item) {
@@ -5009,6 +7098,7 @@ function normalizeState(source) {
   const appearanceMode = source.appearanceMode === "dark" || source.AppearanceMode === "dark" ? "dark" : "light";
   const themeDefaults = defaultThemeColors(appearanceMode);
   const normalized = {
+    gameTitle: String(source.gameTitle || source.GameTitle || "").trim(),
     convention: source.convention || source.Convention || "Сочи",
     poolTarget: Number(source.poolTarget || source.PoolTarget || 20),
     initialPoolTarget: Number(source.initialPoolTarget || source.InitialPoolTarget || source.poolTarget || source.PoolTarget || 20),
@@ -5049,7 +7139,19 @@ function normalizeState(source) {
     customConventions: Array.isArray(source.customConventions) ? source.customConventions.map(normalizeConventionConfig) : [],
     gameId: normalizeGameId(source.gameId || source.GameId),
     remoteUpdatedAt: Number(source.remoteUpdatedAt || source.RemoteUpdatedAt || 0) || null,
+    lifecycleStatus: source.lifecycleStatus === "completed" || source.LifecycleStatus === "completed" ? "completed" : "active",
+    completedAt: source.lifecycleStatus === "completed" || source.LifecycleStatus === "completed"
+      ? Number(source.completedAt || source.CompletedAt || 0) || null
+      : null,
+    seatModelVersion: Number(source.seatModelVersion || 0),
+    seats: Array.isArray(source.seats) ? source.seats : [],
+    participants: Array.isArray(source.participants) ? source.participants : [],
+    seatAssignments: Array.isArray(source.seatAssignments) ? source.seatAssignments : [],
+    creatorParticipantId: source.creatorParticipantId || null,
+    scoringRecordCount: Math.max(0, Number(source.scoringRecordCount || 0)),
+    conventionStatsId: String(source.conventionStatsId || ""),
   };
+  ensureSeatModel(normalized);
   if (!normalized.scoreLog) {
     const previous = { ...state };
     Object.assign(state, normalized);
@@ -5090,9 +7192,16 @@ function restoreState(snapshot) {
   renderSetupPlayers();
   renderRoundRows();
   refresh();
+  if (state.lifecycleStatus === "completed") void reconcileCompletedResult(state.history.some((item) => String(item).includes("досрочно")));
+  const promptKey = state.gameId || "local";
+  if (gameStarted() && activeAppView === "game" && state.lifecycleStatus !== "completed" && !participantSeat(state.seatAssignments, localParticipantId()) && seatChooserPromptedGameId !== promptKey) {
+    queueMicrotask(() => openSeatChooser());
+  }
+
 }
 
 function undoRecord() {
+  if (isGameReadOnly()) return;
   if (undoStack.length === 0) return;
   redoStack.push(cloneState());
   restoreState(undoStack.pop());
@@ -5102,6 +7211,7 @@ function undoRecord() {
 }
 
 function redoRecord() {
+  if (isGameReadOnly()) return;
   if (redoStack.length === 0) return;
   undoStack.push(cloneState());
   restoreState(redoStack.pop());
@@ -5138,6 +7248,7 @@ function setTrickValue(index, value, touched) {
 
 function activeTrickIndices() {
   if (el.gameType.value === "Ручной ввод") return [];
+  if (el.gameType.value === "Мизер") return [Number(el.declarer.value || 0)];
   const roles = getRoles();
   if (isPassOnlyContract(roles)) return [Number(el.declarer.value || 0)];
   return state.players
@@ -5147,6 +7258,7 @@ function activeTrickIndices() {
 
 function autoFillRemainingTricks(changedIndex) {
   if (el.gameType.value === "Ручной ввод") return;
+  if (el.gameType.value === "Мизер") return;
   const active = activeTrickIndices();
   const untouched = active.filter((index) => {
     const input = document.querySelector(`[data-tricks="${index}"]`);
@@ -5187,6 +7299,12 @@ function updateTrickValidation() {
 
 function validateTrickSum(strict) {
   if (el.gameType.value === "Ручной ввод") return true;
+  if (el.gameType.value === "Мизер") {
+    const declarer = Number(el.declarer.value || 0);
+    const input = document.querySelector(`[data-tricks="${declarer}"]`);
+    if (input?.dataset.touched === "true") return true;
+    throw new Error(`Нажмите «Сыграл» или укажите число взяток игрока ${state.players[declarer]}.`);
+  }
   if (isPassOnlyContract()) return true;
   if (isHalfWhistContract()) return true;
   const active = activeTrickIndices();
@@ -5239,14 +7357,15 @@ function playerHistoryDetails(before, after, outcome, scoreDeltas = []) {
     const role = outcome?.roles?.[index];
     const tricks = outcome?.tricks?.[index];
     const skipPassOnlyTricks = outcomePassOnlyContract(outcome) && role === "Пас";
+    const skipMisereDefender = outcome?.type === "misere" && index !== outcome.declarer;
     const poolDelta = Number(after.pool[index] || 0) - Number(before.pool[index] || 0);
     const mountainDelta = Number(after.mountain[index] || 0) - Number(before.mountain[index] || 0);
     const whistParts = [];
 
-    if (role && !(after.players.length === 3 && role === "Отдыхает")) {
+    if (role && !skipMisereDefender && !(after.players.length === 3 && role === "Отдыхает")) {
       parts.push(escapeHtml(roleLabel(role).toLowerCase()));
     }
-    if (Array.isArray(outcome?.tricks) && role !== "Отдыхает" && !skipPassOnlyTricks) {
+    if (Array.isArray(outcome?.tricks) && !skipMisereDefender && role !== "Отдыхает" && !skipPassOnlyTricks) {
       parts.push(`взятки ${format(tricks)}`);
     } else if (Array.isArray(outcome?.tricks) && Number(tricks || 0) > 0) {
       parts.push(`взятки в прикупе ${format(tricks)}`);
@@ -5301,7 +7420,39 @@ function tricksText(tricks) {
 }
 
 function showMessage(message) {
-  el.message.textContent = message;
+  if (!message) {
+    el.message?.replaceChildren();
+    return null;
+  }
+  return notify({ type: "error", message });
+}
+
+const toastTimers = new Map();
+
+function notify({ type = "info", message, duration = 10000, dismissible = true, id = "app-message" } = {}) {
+  if (!el.message || !message) return null;
+  const safeType = ["info", "success", "warning", "error"].includes(type) ? type : "info";
+  const toastId = String(id || `${safeType}:${message}`);
+  let toast = [...el.message.querySelectorAll(".app-toast")].find((item) => item.dataset.toastId === toastId);
+  if (!toast) {
+    toast = document.createElement("div");
+    toast.className = "app-toast";
+    toast.dataset.toastId = toastId;
+    toast.setAttribute("role", safeType === "error" ? "alert" : "status");
+    el.message.appendChild(toast);
+  }
+  toast.className = `app-toast app-toast-${safeType}`;
+  toast.innerHTML = `<span class="app-toast-icon ui-icon" data-icon="${safeType}" aria-hidden="true"></span><span class="app-toast-message"></span>${dismissible ? '<button class="app-toast-close icon-button" type="button" aria-label="Закрыть уведомление"><span class="ui-icon" data-icon="close" aria-hidden="true"></span></button>' : ""}`;
+  toast.querySelector(".app-toast-message").textContent = String(message);
+  const dismiss = () => {
+    window.clearTimeout(toastTimers.get(toastId));
+    toastTimers.delete(toastId);
+    toast.remove();
+  };
+  toast.querySelector(".app-toast-close")?.addEventListener("click", dismiss, { once: true });
+  window.clearTimeout(toastTimers.get(toastId));
+  if (duration > 0) toastTimers.set(toastId, window.setTimeout(dismiss, duration));
+  return { id: toastId, dismiss };
 }
 
 function showRecordValidation(message) {
@@ -5456,4 +7607,7 @@ function keepInside(pos, marginX, marginY) {
   };
 }
 
-initialize();
+void initialize().catch((error) => {
+  logger.error("Application initialization failed", { reason: error?.message });
+  showMessage("Не удалось полностью запустить приложение. Локальные данные не удалены.");
+});

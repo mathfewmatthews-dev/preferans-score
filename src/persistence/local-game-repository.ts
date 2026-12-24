@@ -3,7 +3,7 @@ import { GAME_SCHEMA_VERSION, hashValue } from "../domain/game-event.ts";
 import type { GameState } from "../domain/game-state.ts";
 import { assertValidGameState, cloneGameState } from "../domain/game-state.ts";
 
-export const LOCAL_FORMAT = "preferans-local-v2" as const;
+export const LOCAL_FORMAT = "preferans-local-v3" as const;
 
 export interface LocalGameEnvelope {
   format: typeof LOCAL_FORMAT;
@@ -44,6 +44,8 @@ export class LocalGameRepository {
       ? parsed.state as GameState
       : null;
     if (!legacyState) throw new Error("Неизвестный формат локального сохранения.");
+    if (!legacyState.lifecycleStatus) legacyState.lifecycleStatus = "active";
+    if (legacyState.completedAt === undefined) legacyState.completedAt = null;
     assertValidGameState(legacyState);
     const gameId = String(legacyState.gameId || expectedGameId || "");
     if (!gameId || (expectedGameId && gameId !== expectedGameId)) throw new Error("Локальное сохранение относится к другой партии.");
@@ -68,7 +70,15 @@ export class LocalGameRepository {
     this.assertEnvelope(envelope, envelope.gameId);
     const previous = this.storage.getItem(key);
     if (previous) this.saveBackup(key, previous, envelope.revision);
-    this.storage.setItem(key, JSON.stringify(envelope));
+    // The live game must win over historical backups: if storage is full, drop this
+    // game's backups oldest-first and retry until the primary write succeeds. Only when
+    // no backups remain to free do we surface the failure to the caller.
+    const serialized = JSON.stringify(envelope);
+    try {
+      this.storage.setItem(key, serialized);
+    } catch (error) {
+      if (!this.evictBackupsAndWrite(key, serialized)) throw error;
+    }
   }
 
   remove(key: string): void {
@@ -111,6 +121,32 @@ export class LocalGameRepository {
       const removed = index.shift();
       if (removed) this.storage.removeItem(removed.key);
     }
+  }
+
+  // Evict this game's backups oldest-first, retrying the primary write after each removal.
+  // removeItem() frees space and never throws, so progress is guaranteed regardless of how
+  // full storage is; the shrunken index is only persisted once the live game is safely saved.
+  private evictBackupsAndWrite(key: string, serialized: string): boolean {
+    const index = this.readBackupIndex(key);
+    // Free the persisted index up front so it stops occupying space; it is rebuilt on success.
+    this.storage.removeItem(this.backupIndexKey(key));
+    while (index.length) {
+      const removed = index.shift();
+      if (removed) this.storage.removeItem(removed.key);
+      try {
+        this.storage.setItem(key, serialized);
+        try {
+          this.storage.setItem(this.backupIndexKey(key), JSON.stringify(index));
+        } catch {
+          this.storage.removeItem(this.backupIndexKey(key));
+        }
+        return true;
+      } catch {
+        // Still full — keep evicting older backups.
+      }
+    }
+    this.storage.removeItem(this.backupIndexKey(key));
+    return false;
   }
 
   private readBackupIndex(key: string): Array<{ revision: number; savedAt: number; key: string }> {

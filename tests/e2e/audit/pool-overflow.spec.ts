@@ -122,6 +122,8 @@ test("Ростов: успешная игра сначала списывает 
 });
 
 test("общая пуля сохраняет полную запись без помощи", async ({ page }) => {
+  await clickHeaderAction(page, "#newGameButton");
+  await expect(page.locator("#newGameModal")).toHaveClass(/open/);
   await page.locator("#poolClosingMode").selectOption("total");
   await startGame(page, "Сочи", 3);
   await recordManual(page, 0, "Пуля", 16);

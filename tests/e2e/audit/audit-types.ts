@@ -17,7 +17,7 @@ export interface ConventionOracle {
   gameWinWriteMode: "pool" | "mountain-first";
   raspassScoringMode: "mountain" | "rostov-whist";
   raspassProgression: string;
-  raspassZeroTricksPool: boolean;
+  raspassZeroTricksPoolPoints: number;
 }
 
 export interface ActualSnapshot {
