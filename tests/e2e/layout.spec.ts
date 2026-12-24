@@ -5,8 +5,8 @@ const DESKTOP_HEIGHT = 1080;
 
 test("local development loads the current assets without a service worker cache", async ({ page }) => {
   await page.goto("/?asset-check=165");
-  await expect(page.locator('link[rel="stylesheet"]')).toHaveAttribute("href", /\/styles\.css\?v=168$/);
-  await expect(page.locator('script[type="module"][src*="app.js"]')).toHaveAttribute("src", /\/app\.js\?.*v=168$/);
+  await expect(page.locator('link[rel="stylesheet"]')).toHaveAttribute("href", /\/styles\.css\?v=169$/);
+  await expect(page.locator('script[type="module"][src*="app.js"]')).toHaveAttribute("src", /\/app\.js\?.*v=169$/);
   const radii = await page.locator("#appSidebar").evaluate((sidebar) => ({
     sidebar: getComputedStyle(sidebar).borderRadius,
     card: getComputedStyle(document.documentElement).getPropertyValue("--ui-radius-card").trim()
@@ -1439,6 +1439,38 @@ test("collapsed sidebar keeps square controls and the real logo", async ({ page 
   await expect(page.locator(".sidebar-game-item.is-active .sidebar-game-monogram")).toHaveText("20");
   await page.reload();
   await expect(page.locator("body")).toHaveClass(/sidebar-collapsed/);
+});
+
+test("collapsed sidebar shows the expand glyph on logo hover and keeps game tiles still", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openCleanApp(page);
+  await startGame(page);
+  await page.locator("#sidebarLogoButton").click();
+  await expect(page.locator("body")).toHaveClass(/sidebar-collapsed/);
+
+  const toggle = page.locator("#sidebarLogoButton .sidebar-brand-toggle-hit");
+  await page.mouse.move(700, 450);
+  await expect(toggle).toHaveCSS("opacity", "0");
+  await page.locator("#sidebarLogoButton").hover();
+  await expect(toggle).toHaveCSS("opacity", "1");
+  await expect(page.locator("#sidebarLogoButton .sidebar-brand-toggle-icon")).toBeVisible();
+  const overlap = await page.locator("#sidebarLogoButton").evaluate((button) => {
+    const logo = button.querySelector(".sidebar-logo")!.getBoundingClientRect();
+    const hit = button.querySelector(".sidebar-brand-toggle-hit")!.getBoundingClientRect();
+    return Math.abs((logo.x + logo.width / 2) - (hit.x + hit.width / 2)) + Math.abs((logo.y + logo.height / 2) - (hit.y + hit.height / 2));
+  });
+  expect(overlap).toBeLessThanOrEqual(1);
+
+  const geometry = () => page.locator("#sidebarGamesList").evaluate((list) => {
+    const item = list.querySelector(".sidebar-game-item")!.getBoundingClientRect();
+    const mono = list.querySelector(".sidebar-game-monogram")!.getBoundingClientRect();
+    return { offset: (mono.left + mono.width / 2) - (item.left + item.width / 2), overflow: list.scrollWidth - list.clientWidth };
+  });
+  const idle = await geometry();
+  await page.locator("#sidebarGamesList .sidebar-game-item").first().hover();
+  const hovered = await geometry();
+  expect(Math.abs(hovered.offset - idle.offset)).toBeLessThanOrEqual(0.5);
+  expect(hovered.overflow).toBeLessThanOrEqual(0);
 });
 
 test("settings are a cardless page and new-game actions match", async ({ page }) => {

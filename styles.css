@@ -11694,3 +11694,67 @@ button:not(#stable-button-hover-a):not(#stable-button-hover-b):not(#stable-butto
     max-width: var(--misere-card-w) !important;
   }
 }
+
+/* v169: collapsed sidebar.
+   1) The expand control: the logo turns into the panel icon on hover / keyboard focus
+      (both share one grid cell), instead of an empty hover square under the logo.
+   2) A game tile keeps its geometry on hover: the expanded-row hover padding that
+      reserves room for the "…" button must not apply when that button is hidden. */
+@media (min-width: 901px) {
+  body.sidebar-collapsed #sidebarLogoButton .sidebar-logo,
+  body.sidebar-collapsed #sidebarLogoButton .sidebar-brand-toggle-hit {
+    grid-area: 1 / 1;
+    justify-self: center;
+    align-self: center;
+  }
+
+  body.sidebar-collapsed #sidebarLogoButton .sidebar-brand-toggle-hit {
+    width: 26px;
+    height: 26px;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  body.sidebar-collapsed #sidebarLogoButton .sidebar-brand-toggle-icon {
+    display: block !important;
+    opacity: .78 !important;
+    /* The same panel glyph, mirrored: the arrow points to "expand". */
+    transform: scaleX(-1) !important;
+  }
+
+  body.sidebar-collapsed #sidebarLogoButton:hover .sidebar-logo,
+  body.sidebar-collapsed #sidebarLogoButton:focus-visible .sidebar-logo {
+    opacity: 0;
+  }
+
+  body.sidebar-collapsed #sidebarLogoButton:hover .sidebar-brand-toggle-hit,
+  body.sidebar-collapsed #sidebarLogoButton:focus-visible .sidebar-brand-toggle-hit {
+    opacity: 1;
+  }
+
+  body.sidebar-collapsed #appSidebar .sidebar-game-item .sidebar-game-open,
+  body.sidebar-collapsed #appSidebar .sidebar-game-item:hover .sidebar-game-open,
+  body.sidebar-collapsed #appSidebar .sidebar-game-item:focus-within .sidebar-game-open {
+    padding: 0 !important;
+  }
+
+  body.sidebar-collapsed #appSidebar .sidebar-games-list {
+    overflow-x: hidden !important;
+  }
+}
+
+/* v169: a saved game in the profile has one hover affordance — the row background.
+   The inner open button must not add its own elevated "card" (shadow/lift) on top. */
+#myGamesList .my-game-open,
+#myGamesList .my-game-open:hover,
+#myGamesList .my-game-open:active,
+#myGamesList .my-game-open:focus-visible {
+  background: transparent !important;
+  box-shadow: none !important;
+  transform: none !important;
+}
+
+#myGamesList .my-game-open:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent) !important;
+  outline-offset: -2px;
+}

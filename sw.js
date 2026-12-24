@@ -1,4 +1,4 @@
-const CACHE_NAME = "preference-pwa-v168";
+const CACHE_NAME = "preference-pwa-v169";
 const BUILD_ASSETS = [];
 const APP_SHELL = [
   "./",

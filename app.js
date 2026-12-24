@@ -3166,7 +3166,7 @@ function registerServiceWorker() {
       window.location.reload();
     });
     try {
-      const registration = await navigator.serviceWorker.register("/sw.js?v=168", { updateViaCache: "none" });
+      const registration = await navigator.serviceWorker.register("/sw.js?v=169", { updateViaCache: "none" });
       await registration.update();
     } catch {}
   });
