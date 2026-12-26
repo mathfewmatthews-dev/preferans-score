@@ -105,7 +105,7 @@
       });
     })();
   </script>
-  <link rel="stylesheet" href="styles.css?v=169">
+  <link rel="stylesheet" href="styles.css?v=173">
 </head>
 <body class="guest-account">
   <button id="mobileSidebarButton" class="mobile-sidebar-button" type="button" aria-label="Открыть меню" aria-controls="appSidebar" aria-expanded="false">
@@ -255,7 +255,7 @@
           </div>
                     <div class="pool-actions">
             <button id="calculateScoresButton" class="primary-button calculate-scores-button" type="button" hidden>Посчитать очки</button>
-            <button id="addPoolButton" class="primary-button add-pool-button" type="button" hidden>Добавить пулю</button>
+            <button id="addPoolButton" class="primary-button add-pool-button" type="button" hidden>Добавить очки в пулю</button>
           </div>
           <div class="table-actions">
             <button id="gameActionsButton" class="table-actions-toggle" type="button" aria-label="Действия партии" aria-haspopup="menu" aria-expanded="false"><span class="ui-icon" data-icon="menu" aria-hidden="true"></span></button>
@@ -286,7 +286,7 @@
           </div>
           <div class="score-table-card">
             <h2>&#1057;&#1074;&#1086;&#1076;&#1082;&#1072;</h2>
-            <table><thead><tr><th>&#1048;&#1075;&#1088;&#1086;&#1082;</th><th>&#1055;&#1091;&#1083;&#1103;</th><th>&#1043;&#1086;&#1088;&#1072;</th><th>&#1042;&#1080;&#1089;&#1090;&#1099;</th><th>&#1048;&#1090;&#1086;&#1075;</th></tr></thead><tbody id="scoreBody"></tbody></table>
+            <div class="score-table-scroll"><table><thead><tr><th>&#1048;&#1075;&#1088;&#1086;&#1082;</th><th>&#1055;&#1091;&#1083;&#1103;</th><th>&#1043;&#1086;&#1088;&#1072;</th><th>&#1042;&#1080;&#1089;&#1090;&#1099;</th><th>&#1048;&#1090;&#1086;&#1075;</th></tr></thead><tbody id="scoreBody"></tbody></table></div>
           </div>
           <div class="history-card">
             <h2 class="history-title"><span>&#1046;&#1091;&#1088;&#1085;&#1072;&#1083;</span><span id="statusTitle">&#1048;&#1075;&#1088;&#1072; &#1076;&#1086; 20</span><span id="gameCaption">&#1055;&#1091;&#1083;&#1103;</span></h2>
@@ -1119,6 +1119,6 @@
 
   <script src="firebase-config.js"></script>
   <script src="qr-creator.js?v=57"></script>
-  <script type="module" src="app.js?v=169"></script>
+  <script type="module" src="app.js?v=173"></script>
 </body>
 </html>

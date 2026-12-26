@@ -12,7 +12,7 @@ export async function openCleanApp(page: Page) {
   await expect(page.locator("#homeView")).toBeVisible();
 }
 
-export async function startGame(page: Page, convention = "Сочи", playerCount = 3) {
+export async function startGame(page: Page, convention = "Сочи", playerCount = 3, names = ["Анна", "Борис", "Вера", "Глеб", "Дина"]) {
   if (!(await page.locator("#newGameModal").evaluate((node) => node.classList.contains("open")))) {
     if (await page.locator("#mobileSidebarButton").isVisible()) await page.locator("#mobileSidebarButton").click();
     await page.locator("#sidebarNewGameButton").click();
@@ -20,7 +20,6 @@ export async function startGame(page: Page, convention = "Сочи", playerCount
   await expect(page.locator("#newGameModal")).toHaveClass(/open/);
   await page.locator("#convention").selectOption(convention);
   await page.locator("#playerCount").selectOption(String(playerCount));
-  const names = ["Анна", "Борис", "Вера", "Глеб", "Дина"];
   for (let index = 0; index < playerCount; index += 1) {
     await page.locator(`[data-player-name="${index}"]`).fill(names[index]);
   }

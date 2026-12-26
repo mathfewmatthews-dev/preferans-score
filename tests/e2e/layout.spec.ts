@@ -5,8 +5,8 @@ const DESKTOP_HEIGHT = 1080;
 
 test("local development loads the current assets without a service worker cache", async ({ page }) => {
   await page.goto("/?asset-check=165");
-  await expect(page.locator('link[rel="stylesheet"]')).toHaveAttribute("href", /\/styles\.css\?v=169$/);
-  await expect(page.locator('script[type="module"][src*="app.js"]')).toHaveAttribute("src", /\/app\.js\?.*v=169$/);
+  await expect(page.locator('link[rel="stylesheet"]')).toHaveAttribute("href", /\/styles\.css\?v=173$/);
+  await expect(page.locator('script[type="module"][src*="app.js"]')).toHaveAttribute("src", /\/app\.js\?.*v=173$/);
   const radii = await page.locator("#appSidebar").evaluate((sidebar) => ({
     sidebar: getComputedStyle(sidebar).borderRadius,
     card: getComputedStyle(document.documentElement).getPropertyValue("--ui-radius-card").trim()
@@ -1332,6 +1332,50 @@ test("closed-player markers are centered in a dedicated zone on every classic si
 });
 
 for (const viewport of [
+  { width: 432, height: 900 },
+  { width: 320, height: 700 }
+]) {
+  test(`summary table keeps names and headers on one line and scrolls inside at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await openCleanApp(page);
+    await startGame(page, "Сочи", 3, ["Восток", "Matthew", "Константинопольский"]);
+
+    const frame = page.locator(".score-table-card .score-table-scroll");
+    await frame.scrollIntoViewIfNeeded();
+    const metrics = await frame.evaluate((node) => {
+      const cells = [...node.querySelectorAll<HTMLElement>("th, td")];
+      const wrapped = cells
+        .filter((cell) => {
+          const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            if (!text.textContent?.trim()) continue;
+            const range = document.createRange();
+            range.selectNodeContents(text);
+            if (new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1) return true;
+          }
+          return false;
+        })
+        .map((cell) => cell.textContent?.trim());
+      const card = node.closest<HTMLElement>(".score-table-card")!;
+      return {
+        wrapped,
+        frameScrollWidth: node.scrollWidth,
+        frameClientWidth: node.clientWidth,
+        overflowX: getComputedStyle(node).overflowX,
+        cardOverflows: card.scrollWidth > card.clientWidth + 1,
+        pageOverflows: document.documentElement.scrollWidth > window.innerWidth + 1
+      };
+    });
+
+    expect(metrics.wrapped).toEqual([]);
+    expect(metrics.overflowX).toBe("auto");
+    expect(metrics.cardOverflows).toBe(false);
+    expect(metrics.pageOverflows).toBe(false);
+    if (viewport.width <= 320) expect(metrics.frameScrollWidth).toBeGreaterThan(metrics.frameClientWidth);
+  });
+}
+
+for (const viewport of [
   { width: 3440, height: 900 },
   { width: 2048, height: 1200 },
   { width: 1920, height: 700 },
@@ -1347,6 +1391,10 @@ for (const viewport of [
 
     const addPool = page.locator("#addPoolButton");
     await expect(addPool).toBeVisible();
+    await expect(addPool).toHaveText("Добавить очки в пулю");
+    const closedNotice = page.locator(".app-toast-success", { hasText: "Пуля закрыта" });
+    await expect(closedNotice).toBeVisible();
+    await expect(page.locator(".app-toast-error", { hasText: "Пуля закрыта" })).toHaveCount(0);
     const centerState = await page.locator("#poolSheet").evaluate((svg) => {
       const circle = svg.querySelector<SVGCircleElement>(".center-pool.closed")!;
       const value = svg.querySelector<SVGTextElement>(".center-value")!;

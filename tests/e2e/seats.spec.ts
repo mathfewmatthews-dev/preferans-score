@@ -59,6 +59,37 @@ test("creator edits a table name inline and reorders sides from the game menu", 
   await expect(chooser.getByRole("button", { name: /Юг/ })).toContainText("Ваша сторона");
 });
 
+test("a freed side gets its own name back in the pool", async ({ page }) => {
+  await page.goto("/");
+  await page.locator("#sidebarNewGameButton").click();
+  await page.locator("#startButton").click();
+  const chooser = page.locator("#seatChooserModal");
+  await chooser.getByRole("button", { name: /Восток/ }).click();
+
+  const summaryNames = () => page.locator("#scoreBody .score-player > span:last-child").allTextContents();
+  await page.locator("#scoreBody .score-player").filter({ hasText: "Восток" }).click();
+  const editor = page.locator(".inline-player-name-editor");
+  await editor.fill("Матвей");
+  await editor.press("Enter");
+  await expect.poll(async () => (await summaryNames()).sort()).toEqual(["Запад", "Матвей", "Юг"]);
+
+  // Moving to another side: the name follows the player, the old side is named again.
+  await page.locator("#gameActionsButton").click();
+  await page.locator("#gameSeatsButton").click();
+  await chooser.getByRole("button", { name: /^Юг/ }).click();
+  await expect(chooser).toBeHidden();
+  await expect.poll(async () => (await summaryNames()).sort()).toEqual(["Восток", "Запад", "Матвей"]);
+  await expect(page.locator("#poolSheet")).toContainText("Восток");
+  await expect(page.locator("#poolSheet")).not.toContainText("Юг");
+
+  // Releasing the side entirely restores its label too.
+  await page.locator("#gameActionsButton").click();
+  await page.locator("#gameSeatsButton").click();
+  await chooser.locator("[data-seat-release]").click();
+  await expect.poll(async () => (await summaryNames()).sort()).toEqual(["Восток", "Запад", "Юг"]);
+  await expect(page.locator("#poolSheet")).not.toContainText("Матвей");
+});
+
 test("registered navigation keeps rules visible and catalog ellipsis flat", async ({ page }) => {
   await page.goto("/");
   await page.evaluate(() => document.body.classList.remove("guest-account"));

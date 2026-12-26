@@ -360,8 +360,38 @@ function openSeatChooser(requestedParticipantId = null) {
   setOverlayOpen(ui.modal, true, ui.list.querySelector("button:not([disabled])") || ui.modal.querySelector("[data-seat-close]"));
 }
 
+function seatOccupantsSnapshot() {
+  return new Map(state.seatAssignments.map((item) => [item.seatId, item.participantId || null]));
+}
+
+// After seats change hands, a seat's name in the pool follows its occupant: the new
+// occupant's name, or the side's own label ("Юг", "Запад"…) once it is freed. A name the
+// creator typed for the seat (nameLocked) is kept, unless it is just the departing
+// occupant's own name.
+function syncSeatNamesAfterMove(before) {
+  state.seats.forEach((seat) => {
+    const assignment = state.seatAssignments.find((item) => item.seatId === seat.id);
+    const nowId = assignment?.participantId || null;
+    const beforeId = before.get(seat.id) || null;
+    const shownName = state.players[seat.playerIndex];
+    if (nowId === beforeId) {
+      // Repair a free side still showing someone's name from an earlier move.
+      const stale = !nowId && !seat.nameLocked && shownName !== seat.label
+        && state.participants.some((item) => item.name && item.name === shownName);
+      if (stale) state.players[seat.playerIndex] = seat.label;
+      return;
+    }
+    const previous = beforeId && state.participants.find((item) => item.id === beforeId);
+    const current = nowId && state.participants.find((item) => item.id === nowId);
+    if (seat.nameLocked && !(previous?.name && shownName === previous.name)) return;
+    state.players[seat.playerIndex] = current?.name || seat.label;
+    seat.nameLocked = false;
+  });
+}
+
 async function claimSeat(seatId) {
   ensureSeatModel();
+  const before = seatOccupantsSnapshot();
   const identity = participantIdentity();
   const movingParticipantId = state.creatorParticipantId === identity.id && seatMoveParticipantId
     ? seatMoveParticipantId
@@ -375,9 +405,7 @@ async function claimSeat(seatId) {
   target.participantId = movingParticipantId;
   if (displaced && previous) previous.participantId = displaced;
   if (!state.creatorParticipantId) state.creatorParticipantId = identity.id;
-  const participant = state.participants.find((item) => item.id === movingParticipantId);
-  const seat = state.seats.find((item) => item.id === seatId);
-  if (participant && seat && !seat.nameLocked && participant.name) state.players[seat.playerIndex] = participant.name;
+  syncSeatNamesAfterMove(before);
   refresh();
   saveAutosavedGame({ type: "seat-claimed", payload: { seatId } });
   await persistCurrentGameBeforeSwitch();
@@ -398,7 +426,9 @@ function bindSeatDragAndDrop(list) {
       const source = state.seatAssignments.find((item) => item.seatId === sourceSeatId);
       const target = state.seatAssignments.find((item) => item.seatId === button.dataset.seatId);
       if (!source || !target) return;
+      const before = seatOccupantsSnapshot();
       [source.participantId, target.participantId] = [target.participantId || null, source.participantId || null];
+      syncSeatNamesAfterMove(before);
       refresh();
       saveAutosavedGame({ type: "seats-reordered", payload: { sourceSeatId, targetSeatId: button.dataset.seatId } });
       await persistCurrentGameBeforeSwitch();
@@ -411,7 +441,9 @@ function releaseOwnSeat() {
   ensureSeatModel();
   const assignment = participantSeat(state.seatAssignments, localParticipantId());
   if (!assignment) return;
+  const before = seatOccupantsSnapshot();
   assignment.participantId = null;
+  syncSeatNamesAfterMove(before);
   setOverlayOpen(seatChooserElements().modal, false);
   refresh();
   saveAutosavedGame({ type: "seat-released", payload: { seatId: assignment.seatId } });
@@ -3166,7 +3198,7 @@ function registerServiceWorker() {
       window.location.reload();
     });
     try {
-      const registration = await navigator.serviceWorker.register("/sw.js?v=169", { updateViaCache: "none" });
+      const registration = await navigator.serviceWorker.register("/sw.js?v=173", { updateViaCache: "none" });
       await registration.update();
     } catch {}
   });
@@ -4084,7 +4116,7 @@ function refresh() {
   renderSidebarGames();
   if (actuallyFullyClosed && !wasFullyClosed) {
     launchCelebration();
-    showMessage("Пуля закрыта. Можно добавить следующую пулю.");
+    notify({ type: "success", id: "pool-closed", message: "Пуля закрыта. Можно добавить следующую пулю." });
   }
   wasFullyClosed = actuallyFullyClosed;
 }

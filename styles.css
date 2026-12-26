@@ -11758,3 +11758,44 @@ button:not(#stable-button-hover-a):not(#stable-button-hover-b):not(#stable-butto
   outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent) !important;
   outline-offset: -2px;
 }
+
+/* v172: summary table — columns size to their content (names and headers stay on one
+   line); when the card is narrower than the table, it scrolls horizontally inside its
+   own rounded frame instead of breaking words letter by letter. */
+.score-table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--ui-border);
+  border-radius: 12px;
+}
+
+.score-table-card .score-table-scroll > table {
+  width: 100% !important;
+  min-width: max-content !important;
+  table-layout: auto !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  overflow: visible !important;
+}
+
+.score-table-card .score-table-scroll th,
+.score-table-card .score-table-scroll td {
+  width: auto !important;
+  white-space: nowrap !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+}
+
+.score-table-card .score-table-scroll .score-player {
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  .score-table-card .score-table-scroll th,
+  .score-table-card .score-table-scroll td {
+    padding-left: 10px !important;
+    padding-right: 10px !important;
+  }
+}
